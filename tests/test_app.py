@@ -2004,3 +2004,284 @@ def test_reality_probe_persistence_set_default_and_ddns_config() -> None:
     assert n["ddns_enabled"] == 1
     assert n["ddns_domain"] == "home.example.com"
     assert n["ddns_api_token"] == "cf_secret_ddns_token_99"
+
+
+def test_ss2022_protocol_inbound_share_link_clash_and_singbox_sub() -> None:
+    from app.main import _ss_link_to_clash_proxy
+    from app.protocols.models import ProtocolBuildContext
+    from app.protocols.ss2022 import SS2022_METHOD, generate_ss2022_psk
+    from app.singbox_sub import link_to_singbox_outbound
+
+    handler = get_protocol("ss2022")
+    assert handler is not None
+    assert get_protocol("shadowsocks2022") is handler
+    psk = generate_ss2022_psk()
+    node = {
+        "node_id": "node_ss2022",
+        "name": "SS2022-NAT",
+        "ip": "node.example.com",
+        "public_port": 31000,
+        "listen_port": 31000,
+        "protocol_type": "ss2022",
+    }
+    ctx = ProtocolBuildContext(node=node, materials={"generated_uuid": psk, "remark": "SS2022-NAT"})
+    inbound = handler.build_inbound(ctx)
+    assert inbound["type"] == "shadowsocks"
+    assert inbound["method"] == SS2022_METHOD
+    assert inbound["password"] == psk
+    assert inbound["listen_port"] == 31000
+
+    link = handler.build_share_link(ctx)
+    assert link.startswith("ss://")
+    assert "@node.example.com:31000#SS2022-NAT" in link
+
+    clash_proxy = _ss_link_to_clash_proxy(link)
+    assert clash_proxy is not None
+    assert clash_proxy["type"] == "ss"
+    assert clash_proxy["cipher"] == SS2022_METHOD
+    assert clash_proxy["password"] == psk
+    assert clash_proxy["udp"] is True
+
+    sb_outbound = link_to_singbox_outbound(link)
+    assert sb_outbound is not None
+    assert sb_outbound["type"] == "shadowsocks"
+    assert sb_outbound["method"] == SS2022_METHOD
+    assert sb_outbound["password"] == psk
+
+
+def test_tuic_protocol_inbound_share_link_clash_and_singbox_sub() -> None:
+    from app.main import _tuic_link_to_clash_proxy
+    from app.protocols.models import ProtocolBuildContext
+    from app.singbox_sub import link_to_singbox_outbound
+
+    handler = get_protocol("tuic")
+    assert handler is not None
+    assert get_protocol("tuic5") is handler
+    node = {
+        "node_id": "node_tuic",
+        "name": "TUIC-NAT",
+        "ip": "node.example.com",
+        "public_port": 32000,
+        "listen_port": 32000,
+        "protocol_type": "tuic",
+        "selected_reality_target": "www.example.com",
+    }
+    ctx = ProtocolBuildContext(
+        node=node,
+        materials={
+            "generated_uuid": "11111111-2222-3333-4444-555555555555",
+            "generated_short_id": "abcdef0123456789",
+            "selected_reality_target": "www.example.com",
+            "remark": "TUIC-NAT",
+        },
+    )
+    inbound = handler.build_inbound(ctx)
+    assert inbound["type"] == "tuic"
+    assert inbound["congestion_control"] == "bbr"
+    assert inbound["users"] == [{"uuid": "11111111-2222-3333-4444-555555555555", "password": "abcdef0123456789"}]
+    assert inbound["tls"]["certificate_path"] == "/etc/sing-box/tuic-cert.pem"
+
+    link = handler.build_share_link(ctx)
+    assert link.startswith("tuic://11111111-2222-3333-4444-555555555555:abcdef0123456789@node.example.com:32000?")
+    assert "congestion_control=bbr" in link
+    assert "alpn=h3" in link
+
+    clash_proxy = _tuic_link_to_clash_proxy(link)
+    assert clash_proxy is not None
+    assert clash_proxy["type"] == "tuic"
+    assert clash_proxy["uuid"] == "11111111-2222-3333-4444-555555555555"
+    assert clash_proxy["password"] == "abcdef0123456789"
+    assert clash_proxy["congestion-controller"] == "bbr"
+
+    sb_outbound = link_to_singbox_outbound(link)
+    assert sb_outbound is not None
+    assert sb_outbound["type"] == "tuic"
+    assert sb_outbound["uuid"] == "11111111-2222-3333-4444-555555555555"
+    assert sb_outbound["password"] == "abcdef0123456789"
+    assert sb_outbound["tls"]["alpn"] == ["h3"]
+
+
+def test_create_ss2022_and_tuic_nodes_via_form() -> None:
+    login()
+    form_page = client.get("/nodes/new")
+    assert form_page.status_code == 200
+    assert 'value="ss2022"' in form_page.text
+    assert 'value="tuic"' in form_page.text
+
+    for proto, port in (("ss2022", "33001"), ("tuic", "33002")):
+        resp = client.post(
+            "/nodes/new",
+            data={
+                "name": f"NODE_{proto.upper()}",
+                "ip": "203.0.113.55",
+                "ssh_port": "22",
+                "ssh_user": "root",
+                "ssh_password": "secret-password",
+                "public_port": port,
+                "listen_port": port,
+                "protocol_type": proto,
+                "selected_reality_target": "www.example.com",
+            },
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        node_id = resp.headers["location"].rsplit("/", 1)[-1]
+        node = get_node(node_id)
+        assert node is not None
+        assert node["protocol_type"] == proto
+
+
+def test_remote_script_v16_hardening_atomic_rollback_cgroup_gomemlimit_sysctl_and_firewall() -> None:
+    node = {
+        "node_id": "node_tuic_hard",
+        "name": "TUIC-HARD",
+        "ip": "node.example.com",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "ssh_password": "pw",
+        "public_port": 34443,
+        "listen_port": 34443,
+        "protocol_type": "tuic",
+    }
+    cfg = build_singbox_config(
+        node,
+        generated_uuid="11111111-2222-3333-4444-555555555555",
+        generated_private_key="priv",
+        generated_short_id="shortpwd12345678",
+        selected_reality_target="www.example.com",
+    )
+    script = build_remote_script(
+        node,
+        singbox_config=cfg,
+        node_meta='{"node_id":"node_tuic_hard"}',
+        agent_script="#!/bin/sh\necho ok\n",
+        singbox_archive_url="https://github.com/SagerNet/sing-box/releases/download/v1.11.0/sing-box-1.11.0-linux-amd64.tar.gz",
+        singbox_archive_name="sing-box-1.11.0-linux-amd64.tar.gz",
+    )
+    # Curl retry & timeouts
+    assert "--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120" in script
+    # Container-aware cgroup v2/v1 memory detection + GOMEMLIMIT
+    assert "detect_effective_mem_mb()" in script
+    assert "/sys/fs/cgroup/memory.max" in script
+    assert "/sys/fs/cgroup/memory/memory.limit_in_bytes" in script
+    assert 'SB_GOMEMLIMIT="96MiB"' in script
+    assert 'SB_GOMEMLIMIT="128MiB"' in script
+    # Atomic config check + backup + rollback
+    assert "/etc/sing-box/config.json.new" in script
+    assert "/etc/sing-box/config.json.bak" in script
+    assert "rollback_singbox()" in script
+    # UDP buffer & BBR sysctl (safe container fallback)
+    assert "net.core.rmem_max=8388608" in script
+    assert "net.ipv4.tcp_congestion_control=bbr" in script
+    # Read-only firewall probe
+    assert "ufw status" in script
+    assert "firewall-cmd --state" in script
+    # TUIC cert + UDP listener check
+    assert "'hysteria2', 'anytls', 'tuic'" in script
+    assert '"type": "(hysteria2|tuic)"' in script
+
+
+def test_agent_script_cgroup_v2_v1_memory_detection(monkeypatch) -> None:
+    monkeypatch.setenv("NAT_WEBUI_PUBLIC_BASE_URL", "https://panel.example.com")
+    node = {"node_id": "node_cg", "name": "CG", "ip": "node.example.com", "agent_token": "tok"}
+    script = build_agent_script(node)
+    assert "/sys/fs/cgroup/memory.max" in script
+    assert "/sys/fs/cgroup/memory/memory.limit_in_bytes" in script
+    assert "inactive_file" in script
+    assert '("hysteria2", "tuic")' in script
+
+
+def test_github_release_cache_and_mirror_prefix(monkeypatch, tmp_path) -> None:
+    import io
+    import app.deployer as deployer_mod
+
+    deployer_mod.clear_singbox_release_cache()
+    monkeypatch.setattr(deployer_mod, "SINGBOX_CACHE_DIR", tmp_path / "sb_cache")
+    monkeypatch.setenv("NAT_WEBUI_GITHUB_MIRROR", "https://mirror.example.com")
+
+    call_count = {"n": 0}
+    fake_payload = json.dumps({
+        "tag_name": "v1.11.4",
+        "assets": [
+            {
+                "name": "sing-box-1.11.4-linux-amd64-musl.tar.gz",
+                "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-linux-amd64-musl.tar.gz",
+            }
+        ],
+    }).encode("utf-8")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        call_count["n"] += 1
+        return _FakeResp(fake_payload)
+
+    monkeypatch.setattr(deployer_mod.urllib.request, "urlopen", fake_urlopen)
+    first = deployer_mod._fetch_latest_singbox()
+    second = deployer_mod._fetch_latest_singbox()
+    assert call_count["n"] == 1
+    assert first["tag"] == "v1.11.4"
+    assert first["url"].startswith("https://mirror.example.com/https://github.com/SagerNet/sing-box/")
+    assert second["url"] == first["url"]
+    deployer_mod.clear_singbox_release_cache()
+
+
+def test_all_generated_shell_scripts_pass_posix_sh_syntax_check(monkeypatch) -> None:
+    import subprocess
+
+    monkeypatch.setenv("NAT_WEBUI_PUBLIC_BASE_URL", "https://panel.example.com")
+    agent = build_agent_script({"node_id": "n_sh", "name": "SH", "ip": "203.0.113.10", "agent_token": "tok"})
+    res_agent = subprocess.run(["sh", "-n"], input=agent, text=True, capture_output=True)
+    assert res_agent.returncode == 0, res_agent.stderr
+
+    for proto in ("vless_reality_singbox", "hysteria2", "anytls", "ss2022", "tuic"):
+        node = {
+            "node_id": f"n_{proto}",
+            "name": proto,
+            "ip": "203.0.113.10",
+            "ssh_port": 22,
+            "ssh_user": "root",
+            "ssh_password": "pw",
+            "public_port": 44300,
+            "listen_port": 44300,
+            "protocol_type": proto,
+            "selected_reality_target": "www.example.com",
+        }
+        cfg = build_singbox_config(
+            node,
+            generated_uuid="11111111-2222-3333-4444-555555555555",
+            generated_private_key="priv",
+            generated_short_id="0123456789abcdef",
+            selected_reality_target="www.example.com",
+        )
+        script = build_remote_script(
+            node,
+            singbox_config=cfg,
+            node_meta='{"node_id":"n"}',
+            agent_script=agent,
+            singbox_archive_url="https://github.com/SagerNet/sing-box/releases/download/v1.11.0/sing-box-1.11.0-linux-amd64.tar.gz",
+            singbox_archive_name="sing-box-1.11.0-linux-amd64.tar.gz",
+            listen_checks=[(proto, 44300), ("ss2022", 44301)],
+        )
+        res = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+        assert res.returncode == 0, f"{proto} sh -n failed: {res.stderr}"
+
+    tunnel_script = build_tunnel_remote_script(
+        {
+            "node_id": "n_tun",
+            "ip": "203.0.113.10",
+            "cf_tunnel_token": "tok_cf",
+            "ws_port": 8080,
+            "listen_port": 8080,
+        },
+        singbox_config='{"inbounds":[]}',
+        node_meta='{"node_id":"n_tun"}',
+        agent_script=agent,
+        singbox_assets={"amd64": {"url": "https://github.com/SagerNet/sing-box/releases/download/v1.11.0/sing-box-1.11.0-linux-amd64.tar.gz"}},
+    )
+    res_tun = subprocess.run(["sh", "-n"], input=tunnel_script, text=True, capture_output=True)
+    assert res_tun.returncode == 0, res_tun.stderr

@@ -447,7 +447,7 @@ def list_direct_vless_nodes_by_endpoint(ip: str, ssh_port: int) -> list[dict[str
             conn.execute(
                 """
                 SELECT * FROM nodes
-                WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls')
+                WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls', 'ss2022', 'tuic')
                   AND ip = ?
                   AND ssh_port = ?
                 ORDER BY created_at ASC, updated_at ASC
@@ -466,7 +466,7 @@ def find_direct_vless_port_conflict(
 ) -> dict[str, Any] | None:
     query = """
         SELECT * FROM nodes
-        WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls')
+        WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls', 'ss2022', 'tuic')
           AND ip = ?
           AND (public_port = ? OR listen_port = ?)
     """
@@ -505,7 +505,7 @@ def get_node(node_id: str) -> dict[str, Any] | None:
 
 
 def find_node_by_endpoint(ip: str, ssh_port: int, exclude_node_id: str | None = None) -> dict[str, Any] | None:
-    query = "SELECT * FROM nodes WHERE ip = ? AND ssh_port = ? AND protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls')"
+    query = "SELECT * FROM nodes WHERE ip = ? AND ssh_port = ? AND protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls', 'ss2022', 'tuic')"
     params: list[Any] = [ip, ssh_port]
     if exclude_node_id:
         query += " AND node_id != ?"

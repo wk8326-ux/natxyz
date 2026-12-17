@@ -236,6 +236,8 @@ PROTOCOL_CHAIN = "vless_chain"
 PROTOCOL_TUNNEL = "cf_vless_ws"
 PROTOCOL_HYSTERIA2 = "hysteria2"
 PROTOCOL_ANYTLS = "anytls"
+PROTOCOL_SS2022 = "ss2022"
+PROTOCOL_TUIC = "tuic"
 PROTOCOL_IMPORT = "imported_vless"
 
 
@@ -264,8 +266,16 @@ def is_anytls_protocol(protocol_type: object) -> bool:
     return str(protocol_type or "") == PROTOCOL_ANYTLS
 
 
+def is_ss2022_protocol(protocol_type: object) -> bool:
+    return str(protocol_type or "") == PROTOCOL_SS2022
+
+
+def is_tuic_protocol(protocol_type: object) -> bool:
+    return str(protocol_type or "") == PROTOCOL_TUIC
+
+
 def is_direct_deploy_protocol(protocol_type: object) -> bool:
-    return str(protocol_type or "") in {"", PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS}
+    return str(protocol_type or "") in {"", PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_SS2022, PROTOCOL_TUIC}
 
 
 def is_chain_backend_protocol(protocol_type: object) -> bool:
@@ -453,7 +463,7 @@ def clean_node_form(form: dict[str, str], *, editing_node_id: str | None = None)
         return cleaned, errors
 
     protocol_type = str(form.get("protocol_type") or PROTOCOL_DIRECT).strip() or PROTOCOL_DIRECT
-    if protocol_type not in {PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_CHAIN, PROTOCOL_TUNNEL, PROTOCOL_IMPORT}:
+    if protocol_type not in {PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_SS2022, PROTOCOL_TUIC, PROTOCOL_CHAIN, PROTOCOL_TUNNEL, PROTOCOL_IMPORT}:
         errors.append("protocol_type 不支持")
         protocol_type = PROTOCOL_DIRECT
     cleaned["protocol_type"] = protocol_type
@@ -626,6 +636,8 @@ def protocol_label(protocol_type: object) -> str:
         "hy2": "hy2",
         "hysteria2": "hy2",
         PROTOCOL_ANYTLS: "anytls",
+        PROTOCOL_SS2022: "ss2022",
+        PROTOCOL_TUIC: "tuic",
     }
     return mapping.get(str(protocol_type or ""), str(protocol_type or "-"))
 
@@ -684,6 +696,8 @@ def render_node_form(
             "protocol_import": PROTOCOL_IMPORT,
             "protocol_hysteria2": PROTOCOL_HYSTERIA2,
             "protocol_anytls": PROTOCOL_ANYTLS,
+            "protocol_ss2022": PROTOCOL_SS2022,
+            "protocol_tuic": PROTOCOL_TUIC,
             "chain_mode": CHAIN_MODE,
             "form_kind": form_kind,
             "is_chain_form": form_kind == "chain" or form_values.get("protocol_type") == PROTOCOL_CHAIN,
@@ -792,7 +806,7 @@ def build_install_command(node: dict | object) -> str:
 
 SUBSCRIPTION_SCOPES = {
     "all": None,
-    "direct": (PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_TUNNEL),
+    "direct": (PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_SS2022, PROTOCOL_TUIC, PROTOCOL_TUNNEL),
     "chain": PROTOCOL_CHAIN,
     "imported": PROTOCOL_IMPORT,
 }
@@ -868,6 +882,10 @@ def display_protocol_label(protocol_type: str | None) -> str:
         return "hy2"
     if protocol_type == PROTOCOL_ANYTLS:
         return "anytls"
+    if protocol_type == PROTOCOL_SS2022:
+        return "ss2022"
+    if protocol_type == PROTOCOL_TUIC:
+        return "tuic"
     if protocol_type == PROTOCOL_CHAIN:
         return "chain"
     if protocol_type == PROTOCOL_IMPORT:
@@ -1099,6 +1117,74 @@ def _anytls_link_to_clash_proxy(link: str) -> dict[str, object] | None:
     return proxy
 
 
+def _ss_link_to_clash_proxy(link: str) -> dict[str, object] | None:
+    try:
+        parsed = urllib.parse.urlparse(link)
+    except ValueError:
+        return None
+    if parsed.scheme != "ss" or not parsed.hostname:
+        return None
+    raw_userinfo = urllib.parse.unquote(parsed.username or "")
+    if parsed.password is not None:
+        raw_userinfo = f"{raw_userinfo}:{urllib.parse.unquote(parsed.password)}"
+    method = ""
+    password = ""
+    if ":" in raw_userinfo:
+        method, password = raw_userinfo.split(":", 1)
+    else:
+        padded = raw_userinfo + "=" * ((4 - len(raw_userinfo) % 4) % 4)
+        for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+            try:
+                decoded = decoder(padded.encode("ascii")).decode("utf-8")
+                if ":" in decoded:
+                    method, password = decoded.split(":", 1)
+                    break
+            except Exception:
+                continue
+    if not (method and password):
+        return None
+    name = urllib.parse.unquote(parsed.fragment or parsed.hostname)
+    return {
+        "name": name,
+        "type": "ss",
+        "server": parsed.hostname,
+        "port": parsed.port or 443,
+        "cipher": method,
+        "password": password,
+        "udp": True,
+    }
+
+
+def _tuic_link_to_clash_proxy(link: str) -> dict[str, object] | None:
+    try:
+        parsed = urllib.parse.urlparse(link)
+    except ValueError:
+        return None
+    if parsed.scheme != "tuic" or not parsed.hostname or not parsed.username:
+        return None
+    query = urllib.parse.parse_qs(parsed.query)
+    name = urllib.parse.unquote(parsed.fragment or parsed.hostname)
+    sni = _query_first(query, "sni") or _query_first(query, "peer") or parsed.hostname
+    alpn_raw = _query_first(query, "alpn", "h3") or "h3"
+    alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()] or ["h3"]
+    return {
+        "name": name,
+        "type": "tuic",
+        "server": parsed.hostname,
+        "port": parsed.port or 443,
+        "uuid": urllib.parse.unquote(parsed.username),
+        "password": urllib.parse.unquote(parsed.password or ""),
+        "sni": sni,
+        "alpn": alpn_list,
+        "congestion-controller": _query_first(query, "congestion_control", "bbr") or "bbr",
+        "udp-relay-mode": _query_first(query, "udp_relay_mode", "native") or "native",
+        "skip-cert-verify": (
+            _query_first(query, "allow_insecure") in {"1", "true", "True"}
+            or _query_first(query, "insecure") in {"1", "true", "True"}
+        ),
+    }
+
+
 def build_clash_subscription_payload(scope: str = "all") -> str:
     normalized_scope = normalize_subscription_scope(scope)
     protocol_type = SUBSCRIPTION_SCOPES.get(normalized_scope)
@@ -1119,6 +1205,10 @@ def build_clash_subscription_payload(scope: str = "all") -> str:
             proxy = _hysteria2_link_to_clash_proxy(link)
         if not proxy:
             proxy = _anytls_link_to_clash_proxy(link)
+        if not proxy:
+            proxy = _ss_link_to_clash_proxy(link)
+        if not proxy:
+            proxy = _tuic_link_to_clash_proxy(link)
         if not proxy:
             continue
         base_name = str(proxy["name"])
@@ -1232,7 +1322,7 @@ async def nodes_page(request: Request):
             "can_reinstall": node["protocol_type"] != PROTOCOL_IMPORT,
             "is_chain": is_chain,
         })
-    direct_nodes = [node for node in nodes if node["protocol_type"] in {PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_TUNNEL}]
+    direct_nodes = [node for node in nodes if node["protocol_type"] in {PROTOCOL_DIRECT, PROTOCOL_HYSTERIA2, PROTOCOL_ANYTLS, PROTOCOL_SS2022, PROTOCOL_TUIC, PROTOCOL_TUNNEL}]
     chain_nodes = [node for node in nodes if node["is_chain"]]
     import_nodes = [node for node in nodes if node["protocol_type"] == PROTOCOL_IMPORT]
     import_groups = []

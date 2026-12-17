@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import urllib.parse
 from typing import Any
@@ -16,6 +18,27 @@ def _positive_int(value: str, default: int) -> int:
         return parsed if parsed > 0 else default
     except ValueError:
         return default
+
+
+def _decode_ss_userinfo(raw_userinfo: str) -> tuple[str, str] | None:
+    raw = urllib.parse.unquote(str(raw_userinfo or "").strip())
+    if not raw:
+        return None
+    if ":" in raw:
+        method, password = raw.split(":", 1)
+        if method and password:
+            return method, password
+    padded = raw + "=" * ((4 - len(raw) % 4) % 4)
+    for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+        try:
+            decoded = decoder(padded.encode("ascii")).decode("utf-8")
+            if ":" in decoded:
+                method, password = decoded.split(":", 1)
+                if method and password:
+                    return method, password
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            continue
+    return None
 
 
 def _vless_link_to_singbox_outbound(link: str) -> dict[str, Any] | None:
@@ -154,6 +177,69 @@ def _anytls_link_to_singbox_outbound(link: str) -> dict[str, Any] | None:
     }
 
 
+def _ss_link_to_singbox_outbound(link: str) -> dict[str, Any] | None:
+    try:
+        parsed = urllib.parse.urlparse(link)
+    except ValueError:
+        return None
+    if parsed.scheme != "ss" or not parsed.hostname:
+        return None
+    raw_userinfo = parsed.username or ""
+    if parsed.password is not None:
+        raw_userinfo = f"{raw_userinfo}:{parsed.password}"
+    creds = _decode_ss_userinfo(raw_userinfo)
+    if not creds:
+        return None
+    method, password = creds
+    tag = urllib.parse.unquote(parsed.fragment or parsed.hostname)
+    return {
+        "type": "shadowsocks",
+        "tag": tag,
+        "server": parsed.hostname,
+        "server_port": parsed.port or 443,
+        "method": method,
+        "password": password,
+    }
+
+
+def _tuic_link_to_singbox_outbound(link: str) -> dict[str, Any] | None:
+    try:
+        parsed = urllib.parse.urlparse(link)
+    except ValueError:
+        return None
+    if parsed.scheme != "tuic" or not parsed.hostname or not parsed.username:
+        return None
+    query = urllib.parse.parse_qs(parsed.query)
+    tag = urllib.parse.unquote(parsed.fragment or parsed.hostname)
+    user_uuid = urllib.parse.unquote(parsed.username)
+    user_password = urllib.parse.unquote(parsed.password or "")
+    sni = _query_first(query, "sni") or _query_first(query, "peer") or parsed.hostname
+    cc = _query_first(query, "congestion_control", "bbr") or "bbr"
+    udp_mode = _query_first(query, "udp_relay_mode", "native") or "native"
+    alpn_raw = _query_first(query, "alpn", "h3") or "h3"
+    alpn_list = [item.strip() for item in alpn_raw.split(",") if item.strip()] or ["h3"]
+    insecure = (
+        _query_first(query, "allow_insecure") in {"1", "true", "True"}
+        or _query_first(query, "insecure") in {"1", "true", "True"}
+    )
+    return {
+        "type": "tuic",
+        "tag": tag,
+        "server": parsed.hostname,
+        "server_port": parsed.port or 443,
+        "uuid": user_uuid,
+        "password": user_password,
+        "congestion_control": cc,
+        "udp_relay_mode": udp_mode,
+        "tls": {
+            "enabled": True,
+            "server_name": sni,
+            "alpn": alpn_list,
+            "insecure": insecure,
+        },
+    }
+
+
 def link_to_singbox_outbound(link: str) -> dict[str, Any] | None:
     raw = str(link or "").strip()
     if not raw:
@@ -162,6 +248,8 @@ def link_to_singbox_outbound(link: str) -> dict[str, Any] | None:
         _vless_link_to_singbox_outbound(raw)
         or _hysteria2_link_to_singbox_outbound(raw)
         or _anytls_link_to_singbox_outbound(raw)
+        or _ss_link_to_singbox_outbound(raw)
+        or _tuic_link_to_singbox_outbound(raw)
     )
 
 

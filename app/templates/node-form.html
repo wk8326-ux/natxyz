@@ -13,7 +13,7 @@
         {% elif is_tunnel_form %}
         Cloudflare Tunnel 模式：本机默认监听 8080。
         {% else %}
-        支持 VLESS Reality、Hysteria2、AnyTLS 与 Cloudflare Tunnel。
+        支持 VLESS Reality、Hysteria2、AnyTLS、Shadowsocks 2022、TUIC v5 与 Cloudflare Tunnel。
         {% endif %}
       </p>
     </div>
@@ -124,6 +124,8 @@
           <option value="{{ protocol_direct }}" {% if form_values.get('protocol_type') in ['', protocol_direct] %}selected{% endif %}>VLESS Reality</option>
           <option value="{{ protocol_hysteria2 }}" {% if form_values.get('protocol_type') == protocol_hysteria2 %}selected{% endif %}>Hysteria2</option>
           <option value="{{ protocol_anytls }}" {% if form_values.get('protocol_type') == protocol_anytls %}selected{% endif %}>AnyTLS</option>
+          <option value="{{ protocol_ss2022 }}" {% if form_values.get('protocol_type') == protocol_ss2022 %}selected{% endif %}>Shadowsocks 2022</option>
+          <option value="{{ protocol_tuic }}" {% if form_values.get('protocol_type') == protocol_tuic %}selected{% endif %}>TUIC v5</option>
           <option value="{{ protocol_tunnel }}" {% if form_values.get('protocol_type') == protocol_tunnel %}selected{% endif %}>Cloudflare Tunnel</option>
         </select>
       </label>
@@ -156,7 +158,7 @@
         <input type="number" name="listen_port" value="{{ form_values['listen_port'] }}" min="1" max="65535" placeholder="独立 IP 同公网端口">
       </label>
       <label class="sni-target-only full-span">
-        <span data-vless-label="Reality 伪装目标域名" data-hy2-label="Hysteria2 SNI" data-anytls-label="AnyTLS SNI">Reality 伪装目标域名</span>
+        <span data-vless-label="Reality 伪装目标域名" data-hy2-label="Hysteria2 SNI" data-anytls-label="AnyTLS SNI" data-tuic-label="TUIC v5 SNI">Reality 伪装目标域名</span>
         <div class="secret-input-row">
           <input type="text" name="selected_reality_target" id="reality-target-input" list="reality-target-list" value="{{ form_values.get('selected_reality_target') or 'www.example.com' }}" placeholder="www.microsoft.com">
           <button class="btn" type="button" id="reality-target-probe-btn">预检</button>
@@ -172,6 +174,10 @@
         <div class="field-note vless-note">仅填写域名（不含 https:// 和端口）。独立 IP 如 443 被占用，请将上方公网端口与监听端口改为空闲端口（如 8443）。</div>
         <div class="field-note hy2-note">Hysteria2 使用此域名作为 SNI，并自动生成带 SAN 的自签证书（UDP 端口）。</div>
         <div class="field-note anytls-note">AnyTLS 使用此域名作为 SNI，并自动生成带 SAN 的自签证书（TCP 端口）。</div>
+        <div class="field-note tuic-note">TUIC v5 使用此域名作为 SNI，并自动生成带 SAN 的自签证书（UDP / QUIC BBR）。</div>
+      </div>
+      <div class="full-span ss2022-only">
+        <div class="field-note">Shadowsocks 2022（2022-blake3-aes-128-gcm）无需 SNI 伪装域名与证书，部署时自动生成 16 字节 Base64 密钥，同时监听 TCP 与 UDP，适合超低内存 NAT 机或中转落地。</div>
       </div>
       <label class="hy2-only">
         <span>HY2 上行 Mbps</span>
@@ -226,6 +232,8 @@
   const tunnelValue = '{{ protocol_tunnel }}';
   const hysteria2Value = '{{ protocol_hysteria2 }}';
   const anytlsValue = '{{ protocol_anytls }}';
+  const ss2022Value = '{{ protocol_ss2022 }}';
+  const tuicValue = '{{ protocol_tuic }}';
   const toggleRequired = (selector, required) => {
     document.querySelectorAll(selector).forEach((el) => {
       el.querySelectorAll('input, select, textarea').forEach((input) => {
@@ -238,20 +246,29 @@
     const isTunnel = select.value === tunnelValue;
     const isHy2 = select.value === hysteria2Value;
     const isAnyTLS = select.value === anytlsValue;
+    const isSS2022 = select.value === ss2022Value;
+    const isTuic = select.value === tuicValue;
     const isDirectDeploy = !isTunnel;
+    const needsSni = isDirectDeploy && !isSS2022;
     document.querySelectorAll('.tunnel-only').forEach((el) => el.style.display = isTunnel ? '' : 'none');
     document.querySelectorAll('.hy2-only').forEach((el) => el.style.display = isHy2 ? '' : 'none');
-    document.querySelectorAll('.deploy-port-only, .sni-target-only').forEach((el) => el.style.display = isDirectDeploy ? '' : 'none');
-    document.querySelectorAll('.vless-note').forEach((el) => el.style.display = (!isTunnel && !isHy2 && !isAnyTLS) ? '' : 'none');
+    document.querySelectorAll('.ss2022-only').forEach((el) => el.style.display = isSS2022 ? '' : 'none');
+    document.querySelectorAll('.deploy-port-only').forEach((el) => el.style.display = isDirectDeploy ? '' : 'none');
+    document.querySelectorAll('.sni-target-only').forEach((el) => el.style.display = needsSni ? '' : 'none');
+    document.querySelectorAll('.vless-note').forEach((el) => el.style.display = (needsSni && !isHy2 && !isAnyTLS && !isTuic) ? '' : 'none');
     document.querySelectorAll('.hy2-note').forEach((el) => el.style.display = isHy2 ? '' : 'none');
     document.querySelectorAll('.anytls-note').forEach((el) => el.style.display = isAnyTLS ? '' : 'none');
+    document.querySelectorAll('.tuic-note').forEach((el) => el.style.display = isTuic ? '' : 'none');
     document.querySelectorAll('.tunnel-note').forEach((el) => el.style.display = isTunnel ? '' : 'none');
     document.querySelectorAll('[data-vless-label]').forEach((el) => {
-      el.textContent = isAnyTLS ? el.dataset.anytlsLabel : (isHy2 ? el.dataset.hy2Label : el.dataset.vlessLabel);
+      el.textContent = isAnyTLS
+        ? el.dataset.anytlsLabel
+        : (isHy2 ? el.dataset.hy2Label : (isTuic ? el.dataset.tuicLabel : el.dataset.vlessLabel));
     });
     toggleRequired('.tunnel-only', isTunnel);
     toggleRequired('.hy2-only', isHy2);
-    toggleRequired('.deploy-port-only, .sni-target-only', isDirectDeploy);
+    toggleRequired('.deploy-port-only', isDirectDeploy);
+    toggleRequired('.sni-target-only', needsSni);
   };
   select.addEventListener('change', apply);
   apply();

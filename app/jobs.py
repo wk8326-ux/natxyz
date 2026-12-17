@@ -20,7 +20,7 @@ EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nat-webui-deplo
 _RUNNING_DEPLOYS: set[str] = set()
 _RUNNING_LOCK = Lock()
 
-MULTI_DEPLOY_PROTOCOLS = {"vless_reality_singbox", "hysteria2", "anytls"}
+MULTI_DEPLOY_PROTOCOLS = {"vless_reality_singbox", "hysteria2", "anytls", "ss2022", "tuic"}
 
 
 def is_deploy_running(deploy_id: str) -> bool:

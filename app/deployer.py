@@ -7,6 +7,8 @@ import shlex
 import socket
 import subprocess
 import textwrap
+import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -18,10 +20,19 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .config import AGENT_REPORT_PATH, APP_DIR
-from .protocols.models import ProtocolBuildContext
+from .config import (
+    AGENT_REPORT_PATH,
+    APP_DIR,
+    GITHUB_MIRROR_PREFIX,
+    SINGBOX_CACHE_DIR,
+    SINGBOX_RELEASE_CACHE_TTL_SECONDS,
+)
+from .protocols.anytls import AnyTLSProtocol  # noqa: F401 - register protocol
 from .protocols.hysteria2 import Hysteria2Protocol  # noqa: F401 - register protocol
+from .protocols.models import ProtocolBuildContext
 from .protocols.registry import get_protocol
+from .protocols.ss2022 import SS2022Protocol, generate_ss2022_psk  # noqa: F401 - register protocol
+from .protocols.tuic import TuicProtocol  # noqa: F401 - register protocol
 from .protocols.vless_reality import VlessRealityProtocol  # noqa: F401 - register protocol
 from .regions import replace_vless_fragment, vless_remark_for_node
 
@@ -219,13 +230,111 @@ def generate_reality_materials() -> tuple[str, str, str, str]:
 
 
 
-def _fetch_latest_singbox() -> dict[str, Any]:
+_SINGBOX_RELEASE_CACHE_LOCK = threading.Lock()
+_SINGBOX_RELEASE_CACHE: dict[str, Any] = {"fetched_at": 0.0, "data": None}
+
+
+def apply_github_mirror(url: str, mirror_prefix: str | None = None) -> str:
+    raw_url = str(url or "").strip()
+    if not raw_url:
+        return ""
+    prefix = (
+        str(mirror_prefix).strip().rstrip("/")
+        if mirror_prefix is not None
+        else os.getenv("NAT_WEBUI_GITHUB_MIRROR", GITHUB_MIRROR_PREFIX).strip().rstrip("/")
+    )
+    if not prefix:
+        return raw_url
+    if raw_url.startswith("https://github.com/") and not raw_url.startswith(prefix + "/"):
+        return f"{prefix}/{raw_url}"
+    return raw_url
+
+
+def _decorate_release_with_mirror(release: dict[str, Any]) -> dict[str, Any]:
+    assets_out: dict[str, dict[str, Any]] = {}
+    for arch, info in (release.get("assets") or {}).items():
+        assets_out[arch] = {
+            "name": str(info.get("name", "")).strip(),
+            "url": apply_github_mirror(str(info.get("url", "")).strip()),
+        }
+    amd64_info = assets_out.get("amd64") or {
+        "name": str(release.get("name", "")).strip(),
+        "url": apply_github_mirror(str(release.get("url", "")).strip()),
+    }
+    return {
+        "tag": str(release.get("tag", "")).strip(),
+        "assets": assets_out,
+        "name": amd64_info["name"],
+        "url": amd64_info["url"],
+    }
+
+
+def _load_disk_release_cache() -> tuple[float, dict[str, Any] | None]:
+    cache_file = SINGBOX_CACHE_DIR / "latest_release.json"
+    if not cache_file.exists():
+        return 0.0, None
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        fetched_at = float(payload.get("fetched_at") or 0.0)
+        data = payload.get("data")
+        if isinstance(data, dict) and data.get("url") and data.get("name"):
+            return fetched_at, data
+    except Exception:
+        pass
+    return 0.0, None
+
+
+def _save_disk_release_cache(fetched_at: float, data: dict[str, Any]) -> None:
+    try:
+        SINGBOX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_file = SINGBOX_CACHE_DIR / "latest_release.json"
+        cache_file.write_text(
+            json.dumps({"fetched_at": fetched_at, "data": data}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def clear_singbox_release_cache() -> None:
+    with _SINGBOX_RELEASE_CACHE_LOCK:
+        _SINGBOX_RELEASE_CACHE["fetched_at"] = 0.0
+        _SINGBOX_RELEASE_CACHE["data"] = None
+
+
+def _fetch_latest_singbox(*, force_refresh: bool = False) -> dict[str, Any]:
+    ttl = max(60, int(os.getenv("NAT_WEBUI_SINGBOX_CACHE_TTL", str(SINGBOX_RELEASE_CACHE_TTL_SECONDS))))
+    now = time.time()
+    stale_fallback: dict[str, Any] | None = None
+
+    with _SINGBOX_RELEASE_CACHE_LOCK:
+        cached_data = _SINGBOX_RELEASE_CACHE.get("data")
+        cached_at = float(_SINGBOX_RELEASE_CACHE.get("fetched_at") or 0.0)
+        if not force_refresh and cached_data and (now - cached_at) < ttl:
+            return _decorate_release_with_mirror(cached_data)
+        if cached_data:
+            stale_fallback = cached_data
+        else:
+            disk_at, disk_data = _load_disk_release_cache()
+            if disk_data:
+                stale_fallback = disk_data
+                if not force_refresh and (now - disk_at) < ttl:
+                    _SINGBOX_RELEASE_CACHE["fetched_at"] = disk_at
+                    _SINGBOX_RELEASE_CACHE["data"] = disk_data
+                    return _decorate_release_with_mirror(disk_data)
+
     req = urllib.request.Request(
         SINGBOX_RELEASE_API,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "nat-webui"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.load(resp)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.load(resp)
+    except Exception as exc:
+        if stale_fallback:
+            return _decorate_release_with_mirror(stale_fallback)
+        raise DeployError("download", f"拉取 sing-box 最新版本失败: {exc}", str(exc)) from exc
+
     assets = data.get("assets", []) or []
     chosen_by_arch: dict[str, dict[str, Any]] = {}
     for wanted_arch in ("amd64", "arm64", "armv7"):
@@ -243,8 +352,15 @@ def _fetch_latest_singbox() -> dict[str, Any]:
                 "url": str(chosen.get("browser_download_url", "")).strip(),
             }
     if "amd64" not in chosen_by_arch:
+        if stale_fallback:
+            return _decorate_release_with_mirror(stale_fallback)
         raise DeployError("download", "无法找到适合的 sing-box Linux amd64 发行包", json.dumps(data, ensure_ascii=False, indent=2)[:8000])
-    return {"tag": str(data.get("tag_name", "")).strip(), "assets": chosen_by_arch, **chosen_by_arch["amd64"]}
+    result = {"tag": str(data.get("tag_name", "")).strip(), "assets": chosen_by_arch, **chosen_by_arch["amd64"]}
+    with _SINGBOX_RELEASE_CACHE_LOCK:
+        _SINGBOX_RELEASE_CACHE["fetched_at"] = now
+        _SINGBOX_RELEASE_CACHE["data"] = result
+    _save_disk_release_cache(now, result)
+    return _decorate_release_with_mirror(result)
 
 
 
@@ -498,11 +614,55 @@ def _system_metrics():
                 val = parts[1].strip().split()[0]
                 if val.isdigit():
                     meminfo[parts[0]] = int(val)
-        total_kb = meminfo.get("MemTotal", 0)
-        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
-        if total_kb > 0:
-            metrics["mem_total_mb"] = round(total_kb / 1024)
-            metrics["mem_used_mb"] = round(max(0, total_kb - avail_kb) / 1024)
+        host_total_bytes = meminfo.get("MemTotal", 0) * 1024
+        host_avail_bytes = meminfo.get("MemAvailable", meminfo.get("MemFree", 0)) * 1024
+        host_used_bytes = max(0, host_total_bytes - host_avail_bytes)
+
+        # Container-aware cgroup v2 / v1 memory detection (prevents OpenVZ/LXC NAT VPS from reporting host RAM)
+        cg_limit_bytes = 0
+        cg_used_bytes = 0
+        max_sane_bytes = 1 << 40  # 1 TiB sentinel filter
+        cg2_max = Path("/sys/fs/cgroup/memory.max")
+        cg1_max = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        if cg2_max.exists():
+            raw_max = cg2_max.read_text().strip()
+            if raw_max.isdigit():
+                val = int(raw_max)
+                if 0 < val < max_sane_bytes:
+                    cg_limit_bytes = val
+                    cg2_cur = Path("/sys/fs/cgroup/memory.current")
+                    if cg2_cur.exists():
+                        cur_raw = cg2_cur.read_text().strip()
+                        if cur_raw.isdigit():
+                            cg_used_bytes = int(cur_raw)
+                            cg2_stat = Path("/sys/fs/cgroup/memory.stat")
+                            if cg2_stat.exists():
+                                for sline in cg2_stat.read_text().splitlines():
+                                    sparts = sline.split()
+                                    if len(sparts) == 2 and sparts[0] == "inactive_file" and sparts[1].isdigit():
+                                        cg_used_bytes = max(0, cg_used_bytes - int(sparts[1]))
+                                        break
+        elif cg1_max.exists():
+            raw_max = cg1_max.read_text().strip()
+            if raw_max.isdigit():
+                val = int(raw_max)
+                if 0 < val < max_sane_bytes:
+                    cg_limit_bytes = val
+                    cg1_cur = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                    if cg1_cur.exists():
+                        cur_raw = cg1_cur.read_text().strip()
+                        if cur_raw.isdigit():
+                            cg_used_bytes = int(cur_raw)
+
+        if cg_limit_bytes > 0 and (host_total_bytes == 0 or cg_limit_bytes < host_total_bytes):
+            eff_total = cg_limit_bytes
+            eff_used = min(cg_used_bytes, eff_total) if cg_used_bytes > 0 else min(host_used_bytes, eff_total)
+        else:
+            eff_total = host_total_bytes
+            eff_used = host_used_bytes
+        if eff_total > 0:
+            metrics["mem_total_mb"] = round(eff_total / (1024 * 1024))
+            metrics["mem_used_mb"] = round(max(0, eff_used) / (1024 * 1024))
     except Exception:
         pass
     return metrics
@@ -522,7 +682,7 @@ for item in nodes:
     except (TypeError, ValueError):
         lport_int = 0
     if lport_int > 0:
-        port_set = udp_ports if proto == "hysteria2" else tcp_ports
+        port_set = udp_ports if proto in ("hysteria2", "tuic") else tcp_ports
         if port_set is not None:
             port_listening = lport_int in port_set
     if not singbox_running:
@@ -579,18 +739,23 @@ def build_remote_script(
 ) -> str:
     cron_block = "* * * * * /opt/natctl/agent/report.sh >> /opt/natctl/logs/agent.log 2>&1"
     assets = singbox_assets or {}
-    amd64_url = assets.get("amd64", {}).get("url") or singbox_archive_url
-    arm64_url = assets.get("arm64", {}).get("url") or amd64_url
-    armv7_url = assets.get("armv7", {}).get("url") or amd64_url
+    amd64_url = apply_github_mirror(assets.get("amd64", {}).get("url") or singbox_archive_url)
+    arm64_url = apply_github_mirror(assets.get("arm64", {}).get("url") or amd64_url)
+    armv7_url = apply_github_mirror(assets.get("armv7", {}).get("url") or amd64_url)
     extra_port_checks = ""
     if listen_checks and len(listen_checks) > 1:
         check_lines = []
         for check_proto, check_port in listen_checks:
-            flag = "-lun" if check_proto == "hysteria2" else "-ltn"
+            flag = "-lun" if check_proto in {"hysteria2", "tuic"} else "-ltn"
             check_lines.append(
                 f"          if ! ss {flag} | awk '{{print $4}}' | grep -Eq '(^|:){int(check_port)}$'; then "
-                f"echo 'ERROR: sing-box is not listening on {check_proto} port {int(check_port)}'; exit 1; fi"
+                f"echo 'ERROR: sing-box is not listening on {check_proto} port {int(check_port)}'; rollback_singbox; exit 1; fi"
             )
+            if check_proto == "ss2022":
+                check_lines.append(
+                    f"          if ! ss -lun | awk '{{print $4}}' | grep -Eq '(^|:){int(check_port)}$'; then "
+                    f"echo 'WARN: ss2022 UDP listener not detected on port {int(check_port)}'; fi"
+                )
         extra_port_checks = "\n" + "\n".join(check_lines)
     openrc_script = textwrap.dedent(
         """\
@@ -600,6 +765,7 @@ def build_remote_script(
         command_args="run -c /etc/sing-box/config.json"
         command_background="yes"
         pidfile="/run/sing-box.pid"
+        __GOMEMLIMIT_OPENRC__
         depend() {
           need net
         }
@@ -613,7 +779,7 @@ def build_remote_script(
         Wants=network-online.target
 
         [Service]
-        ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+        __GOMEMLIMIT_SYSTEMD__ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
         Restart=on-failure
         RestartSec=3
         LimitNOFILE=1048576
@@ -650,7 +816,7 @@ def build_remote_script(
             armv7l|armv7*) sb_dl_url={shell_quote(armv7_url)} ;;
             *) echo "ERROR: unsupported arch $sb_arch"; exit 1 ;;
           esac
-          curl -fsSL "$sb_dl_url" -o /tmp/natctl-singbox/{shell_quote(singbox_archive_name)}
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$sb_dl_url" -o /tmp/natctl-singbox/{shell_quote(singbox_archive_name)}
           tar -xzf /tmp/natctl-singbox/{shell_quote(singbox_archive_name)} -C /tmp/natctl-singbox
           bin_path=$(find /tmp/natctl-singbox -type f -name sing-box | head -n 1)
           if [ -z "$bin_path" ]; then
@@ -659,18 +825,59 @@ def build_remote_script(
           fi
           install -m 0755 "$bin_path" /usr/local/bin/sing-box
         fi
-        python3 - <<'PYEOF'
+        detect_effective_mem_mb() {{
+          host_kb=$(awk '/^MemTotal:/ {{print $2; exit}}' /proc/meminfo 2>/dev/null || echo 0)
+          host_mb=$((host_kb / 1024))
+          cg_bytes=0
+          if [ -r /sys/fs/cgroup/memory.max ]; then
+            raw_cg=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)
+            case "$raw_cg" in
+              ''|*[!0-9]*) ;;
+              *) cg_bytes="$raw_cg" ;;
+            esac
+          elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+            raw_cg=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)
+            case "$raw_cg" in
+              ''|*[!0-9]*) ;;
+              *) cg_bytes="$raw_cg" ;;
+            esac
+          fi
+          eff_mb="$host_mb"
+          if [ "$cg_bytes" -gt 0 ] 2>/dev/null && [ "$cg_bytes" -lt 1099511627776 ] 2>/dev/null; then
+            cg_mb=$((cg_bytes / 1048576))
+            if [ "$cg_mb" -gt 0 ] && [ "$eff_mb" -eq 0 -o "$cg_mb" -lt "$eff_mb" ]; then
+              eff_mb="$cg_mb"
+            fi
+          fi
+          echo "$eff_mb"
+        }}
+        eff_mem_mb=$(detect_effective_mem_mb)
+        SB_GOMEMLIMIT=""
+        if [ "$eff_mem_mb" -gt 0 ] 2>/dev/null && [ "$eff_mem_mb" -le 384 ] 2>/dev/null; then
+          SB_GOMEMLIMIT="96MiB"
+        elif [ "$eff_mem_mb" -gt 0 ] 2>/dev/null && [ "$eff_mem_mb" -le 640 ] 2>/dev/null; then
+          SB_GOMEMLIMIT="128MiB"
+        fi
+        echo "INFO: detected effective container memory ${{eff_mem_mb}}MB (GOMEMLIMIT=${{SB_GOMEMLIMIT:-unset}})"
+        SB_GOMEMLIMIT="$SB_GOMEMLIMIT" python3 - <<'PYEOF'
+import os
 from pathlib import Path
+gomem = os.environ.get("SB_GOMEMLIMIT", "").strip()
+systemd_tpl = {systemd_script!r}
+openrc_tpl = {openrc_script!r}
+systemd_out = systemd_tpl.replace("__GOMEMLIMIT_SYSTEMD__", f"Environment=GOMEMLIMIT={{gomem}}\n" if gomem else "")
+openrc_out = openrc_tpl.replace("__GOMEMLIMIT_OPENRC__", f'export GOMEMLIMIT="{{gomem}}"' if gomem else "")
 Path({REMOTE_MARK_FILE!r}).write_text({(MARK_CONTENT + chr(10))!r})
-Path({REMOTE_SINGBOX_CONFIG!r}).write_text({(singbox_config + chr(10))!r})
+Path({(REMOTE_SINGBOX_CONFIG + ".new")!r}).write_text({(singbox_config + chr(10))!r})
 Path({REMOTE_META_FILE!r}).write_text({(node_meta + chr(10))!r})
 Path({REMOTE_AGENT_SCRIPT!r}).write_text({agent_script!r})
-Path('/etc/init.d/sing-box').write_text({openrc_script!r})
-Path('/etc/systemd/system/sing-box.service').write_text({systemd_script!r})
+Path('/etc/init.d/sing-box').write_text(openrc_out)
+Path('/etc/systemd/system/sing-box.service').write_text(systemd_out)
 PYEOF
-        if grep -Eq '"type": "(hysteria2|anytls)"' {shell_quote(REMOTE_SINGBOX_CONFIG)}; then
+        if grep -Eq '"type": "(hysteria2|anytls|tuic)"' {shell_quote(REMOTE_SINGBOX_CONFIG + ".new")}; then
           if ! command -v openssl >/dev/null 2>&1; then
             echo 'ERROR: openssl unavailable for self-signed certificate'
+            rm -f {shell_quote(REMOTE_SINGBOX_CONFIG + ".new")}
             exit 1
           fi
           python3 - <<'PYEOF_CERTS'
@@ -678,11 +885,11 @@ import json
 import subprocess
 from pathlib import Path
 
-cfg = json.load(open({REMOTE_SINGBOX_CONFIG!r}))
+cfg = json.load(open({(REMOTE_SINGBOX_CONFIG + ".new")!r}))
 cert_specs = []
 for inbound in cfg.get('inbounds', []):
     inbound_type = inbound.get('type')
-    if inbound_type not in {'hysteria2', 'anytls'}:
+    if inbound_type not in {'hysteria2', 'anytls', 'tuic'}:
         continue
     tls = inbound.get('tls') or {{}}
     cert_path = tls.get('certificate_path')
@@ -706,11 +913,40 @@ for cert_path, key_path, server_name in cert_specs:
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key_path, '-out', cert_path, '-days', '3650', '-subj', f'/CN={{server_name}}', '-addext', f'subjectAltName = DNS:{{server_name}}'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         conf_path = '/tmp/natwebui-openssl.cnf'
-        Path(conf_path).write_text(f'''[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_req\nprompt=no\n[req_distinguished_name]\nCN={{server_name}}\n[v3_req]\nsubjectAltName=DNS:{{server_name}}\n''')
+        Path(conf_path).write_text(f"[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_req\nprompt=no\n[req_distinguished_name]\nCN={{server_name}}\n[v3_req]\nsubjectAltName=DNS:{{server_name}}\n")
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key_path, '-out', cert_path, '-days', '3650', '-config', conf_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     key_file.chmod(0o600)
 PYEOF_CERTS
         fi
+        if ! /usr/local/bin/sing-box check -c {shell_quote(REMOTE_SINGBOX_CONFIG + ".new")} >/opt/natctl/logs/sing-box-check.log 2>&1; then
+          echo 'ERROR: sing-box config check failed (existing service untouched)'
+          cat /opt/natctl/logs/sing-box-check.log
+          rm -f {shell_quote(REMOTE_SINGBOX_CONFIG + ".new")}
+          exit 1
+        fi
+        if [ -f {shell_quote(REMOTE_SINGBOX_CONFIG)} ]; then
+          cp -f {shell_quote(REMOTE_SINGBOX_CONFIG)} {shell_quote(REMOTE_SINGBOX_CONFIG + ".bak")}
+        fi
+        mv -f {shell_quote(REMOTE_SINGBOX_CONFIG + ".new")} {shell_quote(REMOTE_SINGBOX_CONFIG)}
+        if grep -Eq '"type": "(hysteria2|tuic)"' {shell_quote(REMOTE_SINGBOX_CONFIG)}; then
+          if command -v sysctl >/dev/null 2>&1; then
+            sysctl -w net.core.rmem_max=8388608 >/dev/null 2>&1 || true
+            sysctl -w net.core.wmem_max=8388608 >/dev/null 2>&1 || true
+            sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+            sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+          fi
+        fi
+        rollback_singbox() {{
+          if [ -f {shell_quote(REMOTE_SINGBOX_CONFIG + ".bak")} ]; then
+            echo 'WARN: restoring previous sing-box config from backup'
+            cp -f {shell_quote(REMOTE_SINGBOX_CONFIG + ".bak")} {shell_quote(REMOTE_SINGBOX_CONFIG)}
+            if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+              systemctl restart sing-box >/dev/null 2>&1 || true
+            elif command -v rc-service >/dev/null 2>&1; then
+              rc-service sing-box restart >/dev/null 2>&1 || true
+            fi
+          fi
+        }}
         chmod +x {shell_quote(REMOTE_AGENT_SCRIPT)} /etc/init.d/sing-box
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
           systemctl stop sing-box >/dev/null 2>&1 || true
@@ -720,14 +956,14 @@ PYEOF_CERTS
         fi
         sleep 1
         if command -v ss >/dev/null 2>&1; then
-          if grep -q '"type": "hysteria2"' {shell_quote(REMOTE_SINGBOX_CONFIG)}; then
+          if grep -Eq '"type": "(hysteria2|tuic)"' {shell_quote(REMOTE_SINGBOX_CONFIG)}; then
             ss_listen_args='-lunp'
             ss_check_args='-lun'
           else
             ss_listen_args='-ltnp'
             ss_check_args='-ltn'
           fi
-          port_pids=$(ss $ss_listen_args 2>/dev/null | awk '$4 ~ /:{int(node["listen_port"])}$/ {{print $0}}' | sed -En 's/.*pid=([0-9][0-9]*).*/\\1/p' | sort -u)
+          port_pids=$(ss $ss_listen_args 2>/dev/null | awk '$4 ~ /:{int(node["listen_port"])}$/ {{print $0}}' | sed -En 's/.*pid=([0-9][0-9]*).*/\1/p' | sort -u)
           for pid in $port_pids; do
             cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
             case "$cmdline" in
@@ -738,6 +974,7 @@ PYEOF_CERTS
               *)
                 echo "ERROR: port {int(node["listen_port"])} is occupied by non-NAT-WebUI process: $pid $cmdline"
                 ss $ss_listen_args 2>/dev/null | awk '$4 ~ /:{int(node["listen_port"])}$/ {{print $0}}' || true
+                rollback_singbox
                 exit 1
                 ;;
             esac
@@ -746,21 +983,17 @@ PYEOF_CERTS
           if ss $ss_listen_args 2>/dev/null | awk '$4 ~ /:{int(node["listen_port"])}$/ {{print $0}}' | grep -q .; then
             echo 'ERROR: sing-box listen port is still occupied after cleanup'
             ss $ss_listen_args 2>/dev/null | awk '$4 ~ /:{int(node["listen_port"])}$/ {{print $0}}' || true
+            rollback_singbox
             exit 1
           fi
         else
           pkill -f 'sing-box run -c /etc/sing-box/config.json' 2>/dev/null || true
           sleep 1
         fi
-        if ! /usr/local/bin/sing-box check -c /etc/sing-box/config.json >/opt/natctl/logs/sing-box-check.log 2>&1; then
-          echo 'ERROR: sing-box config check failed'
-          cat /opt/natctl/logs/sing-box-check.log
-          exit 1
-        fi
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
           systemctl daemon-reload >/dev/null 2>&1 || true
           systemctl enable sing-box >/dev/null 2>&1 || true
-          systemctl restart sing-box >/dev/null 2>&1
+          systemctl restart sing-box >/dev/null 2>&1 || true
           if command -v crontab >/dev/null 2>&1; then
             systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
           fi
@@ -769,24 +1002,31 @@ PYEOF_CERTS
             echo 'ERROR: sing-box systemd service is not active'
             systemctl status sing-box --no-pager 2>/dev/null || true
             journalctl -u sing-box -n 80 --no-pager 2>/dev/null || true
+            rollback_singbox
             exit 1
           fi
         elif command -v rc-service >/dev/null 2>&1; then
           rc-update add sing-box default >/dev/null 2>&1 || true
-          rc-service sing-box restart >/dev/null 2>&1 || rc-service sing-box start >/dev/null 2>&1
+          rc-service sing-box restart >/dev/null 2>&1 || rc-service sing-box start >/dev/null 2>&1 || true
           sleep 1
           if ! rc-service sing-box status >/dev/null 2>&1; then
             echo 'ERROR: sing-box OpenRC service is not running'
             tail -80 /opt/natctl/logs/sing-box.log 2>/dev/null || true
+            rollback_singbox
             exit 1
           fi
         else
           pkill -f 'sing-box run -c /etc/sing-box/config.json' 2>/dev/null || true
-          nohup /usr/local/bin/sing-box run -c /etc/sing-box/config.json >/opt/natctl/logs/sing-box.log 2>&1 &
+          if [ -n "$SB_GOMEMLIMIT" ]; then
+            GOMEMLIMIT="$SB_GOMEMLIMIT" nohup /usr/local/bin/sing-box run -c /etc/sing-box/config.json >/opt/natctl/logs/sing-box.log 2>&1 &
+          else
+            nohup /usr/local/bin/sing-box run -c /etc/sing-box/config.json >/opt/natctl/logs/sing-box.log 2>&1 &
+          fi
           sleep 1
           if ! pgrep -f 'sing-box run -c /etc/sing-box/config.json' >/dev/null 2>&1; then
             echo 'ERROR: sing-box process exited after start'
             tail -80 /opt/natctl/logs/sing-box.log 2>/dev/null || true
+            rollback_singbox
             exit 1
           fi
         fi
@@ -794,8 +1034,14 @@ PYEOF_CERTS
           if ! ss $ss_check_args | awk '{{print $4}}' | grep -Eq '(^|:){int(node["listen_port"])}$'; then
             echo 'ERROR: sing-box is not listening on port {int(node["listen_port"])}'
             ss $ss_listen_args 2>/dev/null || ss $ss_check_args 2>/dev/null || true
+            rollback_singbox
             exit 1
           fi{extra_port_checks}
+        fi
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+          echo 'WARN: ufw firewall is active; ensure port {int(node["listen_port"])} is allowed'
+        elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+          echo 'WARN: firewalld is active; ensure port {int(node["listen_port"])} is allowed'
         fi
         if ! command -v crontab >/dev/null 2>&1; then
           echo 'ERROR: crontab is unavailable; cannot install Agent report schedule'
@@ -818,7 +1064,6 @@ PYEOF_CERTS
         """
     )
 
-
 def build_tunnel_remote_script(
     node: dict,
     *,
@@ -830,9 +1075,10 @@ def build_tunnel_remote_script(
     cron_block = "* * * * * /opt/natctl/agent/report.sh >> /opt/natctl/logs/agent.log 2>&1"
     cf_token = str(node.get("cf_tunnel_token") or "").strip()
     listen_port = int(node.get("ws_port") or node.get("listen_port") or 8080)
-    amd64_url = singbox_assets.get("amd64", {}).get("url", "")
-    arm64_url = singbox_assets.get("arm64", {}).get("url", amd64_url)
-    armv7_url = singbox_assets.get("armv7", {}).get("url", amd64_url)
+    amd64_url = apply_github_mirror(singbox_assets.get("amd64", {}).get("url", ""))
+    arm64_url = apply_github_mirror(singbox_assets.get("arm64", {}).get("url", amd64_url))
+    armv7_url = apply_github_mirror(singbox_assets.get("armv7", {}).get("url", amd64_url))
+    cf_base_url = apply_github_mirror("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-")
     openrc_singbox = textwrap.dedent("""\
         #!/sbin/openrc-run
         name="sing-box"
@@ -907,7 +1153,7 @@ def build_tunnel_remote_script(
         esac
         if ! command -v sing-box >/dev/null 2>&1; then
           echo 'INFO: sing-box missing, downloading release package'
-          curl -fL "$sb_url" -o /tmp/natctl-singbox/sing-box.tar.gz
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$sb_url" -o /tmp/natctl-singbox/sing-box.tar.gz
           tar -xzf /tmp/natctl-singbox/sing-box.tar.gz -C /tmp/natctl-singbox
           bin_path=$(find /tmp/natctl-singbox -type f -name sing-box | head -n 1)
           if [ -z "$bin_path" ]; then
@@ -917,7 +1163,7 @@ def build_tunnel_remote_script(
           install -m 0755 "$bin_path" /usr/local/bin/sing-box
         fi
         if ! command -v cloudflared >/dev/null 2>&1; then
-          curl -fL -o /usr/local/bin/cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cf_arch"
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 -o /usr/local/bin/cloudflared "{cf_base_url}$cf_arch"
           chmod +x /usr/local/bin/cloudflared
         fi
         python3 - <<'PYEOF'
@@ -1001,6 +1247,8 @@ def run_multi_real_deploy(nodes: list[dict], *, chain_entries: list[dict[str, An
     entries = []
     for item in nodes:
         generated_uuid, generated_private_key, generated_public_key, generated_short_id = generate_reality_materials()
+        if str(item.get("protocol_type") or "") == "ss2022":
+            generated_uuid = generate_ss2022_psk()
         selected_reality_target = choose_reality_target(item)
         entries.append(
             {
@@ -1088,8 +1336,13 @@ def run_multi_real_deploy(nodes: list[dict], *, chain_entries: list[dict[str, An
             },
         )
         protocol_type = str(node.get("protocol_type") or "vless_reality_singbox")
-        if handler and protocol_type in {"hysteria2", "anytls"}:
-            cert_file = "/etc/sing-box/anytls-cert.pem" if protocol_type == "anytls" else "/etc/sing-box/hysteria2-cert.pem"
+        if handler and protocol_type in {"hysteria2", "anytls", "tuic"}:
+            cert_map = {
+                "anytls": "/etc/sing-box/anytls-cert.pem",
+                "hysteria2": "/etc/sing-box/hysteria2-cert.pem",
+                "tuic": "/etc/sing-box/tuic-cert.pem",
+            }
+            cert_file = cert_map[protocol_type]
             try:
                 certificate_output = executor.run(f"openssl x509 -in {cert_file} -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
                 certificate_pin = first_clean_output_line(certificate_output)
@@ -1167,6 +1420,8 @@ def run_real_deploy(node: dict) -> DeployResult:
 
     protocol_type = str(node.get("protocol_type") or "vless")
     generated_uuid, generated_private_key, generated_public_key, generated_short_id = generate_reality_materials()
+    if protocol_type == "ss2022":
+        generated_uuid = generate_ss2022_psk()
     selected_reality_target = choose_reality_target(node)
 
     if protocol_type == "cf_vless_ws":
@@ -1251,8 +1506,13 @@ def run_real_deploy(node: dict) -> DeployResult:
                 "remark": vless_remark_for_node(node, allow_lookup=True),
             },
         )
-        if handler and protocol_type in {"hysteria2", "anytls"}:
-            cert_file = "/etc/sing-box/anytls-cert.pem" if protocol_type == "anytls" else "/etc/sing-box/hysteria2-cert.pem"
+        if handler and protocol_type in {"hysteria2", "anytls", "tuic"}:
+            cert_map = {
+                "anytls": "/etc/sing-box/anytls-cert.pem",
+                "hysteria2": "/etc/sing-box/hysteria2-cert.pem",
+                "tuic": "/etc/sing-box/tuic-cert.pem",
+            }
+            cert_file = cert_map[protocol_type]
             try:
                 certificate_output = executor.run(f"openssl x509 -in {cert_file} -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
                 certificate_pin = first_clean_output_line(certificate_output)
