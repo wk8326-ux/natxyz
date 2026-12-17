@@ -2285,3 +2285,15 @@ def test_all_generated_shell_scripts_pass_posix_sh_syntax_check(monkeypatch) -> 
     )
     res_tun = subprocess.run(["sh", "-n"], input=tunnel_script, text=True, capture_output=True)
     assert res_tun.returncode == 0, res_tun.stderr
+
+
+def test_subscription_url_respects_public_base_url_and_proxy_proto(monkeypatch) -> None:
+    login()
+    monkeypatch.setenv("NAT_WEBUI_PUBLIC_BASE_URL", "https://panel.example.com")
+    resp = client.get("/nodes")
+    assert resp.status_code == 200
+    assert "https://panel.example.com/sub/" in resp.text
+    monkeypatch.delenv("NAT_WEBUI_PUBLIC_BASE_URL", raising=False)
+    resp2 = client.get("/nodes", headers={"X-Forwarded-Proto": "https"})
+    assert resp2.status_code == 200
+    assert "https://testserver/sub/" in resp2.text

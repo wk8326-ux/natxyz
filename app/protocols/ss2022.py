@@ -67,7 +67,7 @@ class SS2022Protocol:
         host = _format_uri_host(str(node.get("ip") or "").strip())
         port = int(node.get("public_port") or node.get("listen_port") or 443)
         remark = urllib.parse.quote(str(context.materials.get("remark") or node.get("name") or "SS2022"), safe="")
-        userinfo = base64.urlsafe_b64encode(f"{SS2022_METHOD}:{password}".encode("utf-8")).decode("ascii").rstrip("=")
+        userinfo = urllib.parse.quote(f"{SS2022_METHOD}:{password}", safe=":")
         return f"ss://{userinfo}@{host}:{port}#{remark}"
 
 

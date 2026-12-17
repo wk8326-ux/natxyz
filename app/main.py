@@ -4,6 +4,7 @@ import base64
 from contextlib import asynccontextmanager
 import ipaddress
 import json
+import os
 from urllib.parse import urlparse
 import re
 import secrets
@@ -868,22 +869,50 @@ def subscription_filename(scope: str, kind: str) -> str:
     return f"{prefix}-{suffix}"
 
 
+def _build_public_url(request: Request, route_name: str, *, token: str, **params: str) -> str:
+    url = request.url_for(route_name, token=token).include_query_params(**params)
+    public_base = os.getenv("NAT_WEBUI_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if public_base:
+        parsed_base = urllib.parse.urlsplit(public_base)
+        parsed_url = urllib.parse.urlsplit(str(url))
+        if parsed_base.scheme and parsed_base.netloc:
+            return urllib.parse.urlunsplit((
+                parsed_base.scheme,
+                parsed_base.netloc,
+                parsed_url.path,
+                parsed_url.query,
+                parsed_url.fragment,
+            ))
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if forwarded_proto in {"http", "https"}:
+        parsed_url = urllib.parse.urlsplit(str(url))
+        if parsed_url.scheme != forwarded_proto:
+            return urllib.parse.urlunsplit((
+                forwarded_proto,
+                parsed_url.netloc,
+                parsed_url.path,
+                parsed_url.query,
+                parsed_url.fragment,
+            ))
+    return str(url)
+
+
 def build_subscription_url(request: Request, scope: str = "all", client: str = "default") -> str:
     token = get_or_create_subscription_token()
     params = {"scope": normalize_subscription_scope(scope)}
     if client != "default":
         params["client"] = client
-    return str(request.url_for("subscription_feed", token=token).include_query_params(**params))
+    return _build_public_url(request, "subscription_feed", token=token, **params)
 
 
 def build_clash_subscription_url(request: Request, scope: str = "all") -> str:
     token = get_or_create_subscription_token()
-    return str(request.url_for("clash_subscription_feed", token=token).include_query_params(scope=normalize_subscription_scope(scope)))
+    return _build_public_url(request, "clash_subscription_feed", token=token, scope=normalize_subscription_scope(scope))
 
 
 def build_singbox_subscription_url(request: Request, scope: str = "all") -> str:
     token = get_or_create_subscription_token()
-    return str(request.url_for("singbox_subscription_feed", token=token).include_query_params(scope=normalize_subscription_scope(scope)))
+    return _build_public_url(request, "singbox_subscription_feed", token=token, scope=normalize_subscription_scope(scope))
 
 
 
@@ -1387,10 +1416,10 @@ async def rotate_subscription_token_action(request: Request):
     token_state = rotate_subscription_token()
     new_token = token_state["subscription_token"]
     subscription_urls = {
-        "all": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="all", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="all")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="all")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="all"))},
-        "direct": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="direct", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="direct")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="direct")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="direct"))},
-        "chain": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="chain", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="chain")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="chain")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="chain"))},
-        "imported": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="imported", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="imported")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="imported")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="imported"))},
+        "all": {"v2rayng": _build_public_url(request, "subscription_feed", token=new_token, scope="all", client="xray"), "singbox": _build_public_url(request, "subscription_feed", token=new_token, scope="all"), "singbox_json": _build_public_url(request, "singbox_subscription_feed", token=new_token, scope="all"), "clash": _build_public_url(request, "clash_subscription_feed", token=new_token, scope="all")},
+        "direct": {"v2rayng": _build_public_url(request, "subscription_feed", token=new_token, scope="direct", client="xray"), "singbox": _build_public_url(request, "subscription_feed", token=new_token, scope="direct"), "singbox_json": _build_public_url(request, "singbox_subscription_feed", token=new_token, scope="direct"), "clash": _build_public_url(request, "clash_subscription_feed", token=new_token, scope="direct")},
+        "chain": {"v2rayng": _build_public_url(request, "subscription_feed", token=new_token, scope="chain", client="xray"), "singbox": _build_public_url(request, "subscription_feed", token=new_token, scope="chain"), "singbox_json": _build_public_url(request, "singbox_subscription_feed", token=new_token, scope="chain"), "clash": _build_public_url(request, "clash_subscription_feed", token=new_token, scope="chain")},
+        "imported": {"v2rayng": _build_public_url(request, "subscription_feed", token=new_token, scope="imported", client="xray"), "singbox": _build_public_url(request, "subscription_feed", token=new_token, scope="imported"), "singbox_json": _build_public_url(request, "singbox_subscription_feed", token=new_token, scope="imported"), "clash": _build_public_url(request, "clash_subscription_feed", token=new_token, scope="imported")},
     }
     return JSONResponse({
         "ok": True,

@@ -25,6 +25,6 @@ fi
 
 HOST="${NAT_WEBUI_HOST:-0.0.0.0}"
 PORT="${NAT_WEBUI_PORT:-8788}"
-nohup .venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT" > logs/uvicorn.out 2> logs/uvicorn.err &
+nohup .venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT" --proxy-headers --forwarded-allow-ips="*" > logs/uvicorn.out 2> logs/uvicorn.err &
 echo $! > data/uvicorn.pid
 echo "NAT WebUI started on $HOST:$PORT (PID $(cat data/uvicorn.pid))"
