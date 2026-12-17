@@ -1,8 +1,11 @@
 {% extends 'base.html' %}
 
 {% block content %}
-<section class="panel">
-  <div class="panel-title">{{ message }}</div>
-  <a class="link-btn" href="/nodes">返回节点列表</a>
+<section class="panel" style="max-width:480px;">
+  <h2 class="panel-title">{{ message }}</h2>
+  <p class="panel-subtitle">该记录可能已被删除或地址不正确。</p>
+  <div>
+    <a class="btn btn-primary" href="/nodes">返回节点列表</a>
+  </div>
 </section>
 {% endblock %}

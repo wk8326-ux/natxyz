@@ -133,8 +133,7 @@ class RemoteExecutor:
     def run(self, script: str, *, timeout: int = 120) -> str:
         args = [
             "sshpass",
-            "-p",
-            self.password,
+            "-e",
             "ssh",
             "-o",
             "StrictHostKeyChecking=no",
@@ -148,12 +147,15 @@ class RemoteExecutor:
             "sh",
             "-s",
         ]
+        env = os.environ.copy()
+        env["SSHPASS"] = str(self.password or "")
         proc = subprocess.run(
             args,
             input=script,
             text=True,
             capture_output=True,
             timeout=timeout,
+            env=env,
         )
         output = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode != 0:
@@ -408,6 +410,7 @@ def build_agent_script(node: dict) -> str:
     public_ip = json.dumps(node["ip"], ensure_ascii=False)
     script = """#!/bin/sh
 set -eu
+umask 077
 meta_file={meta_file}
 if [ ! -f "$meta_file" ]; then
   echo "missing meta file" >&2
@@ -418,38 +421,142 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 hostname_val=$(hostname 2>/dev/null || echo unknown)
 report_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-python3 - <<'PYEOF' > /tmp/natctl-agent-reports.jsonl
+tmp_file=$(mktemp /tmp/natctl-agent-reports.XXXXXX)
+trap 'rm -f "$tmp_file"' EXIT
+NAT_REPORT_TIME="$report_time" NAT_HOSTNAME="$hostname_val" python3 - <<'PYEOF' > "$tmp_file"
 import json
+import os
+import re
+import subprocess
 from pathlib import Path
+
 meta = json.loads(Path({meta_file_py}).read_text())
 nodes = meta.get("nodes") or [meta]
-report_time = "__REPORT_TIME__"
-hostname = "__HOSTNAME__"
+report_time = os.environ.get("NAT_REPORT_TIME", "")
+hostname = os.environ.get("NAT_HOSTNAME", "unknown")
 public_ip = {public_ip}
+
+def _cmd_out(args):
+    try:
+        proc = subprocess.run(args, text=True, capture_output=True, timeout=5)
+        return proc.returncode, (proc.stdout or "").strip()
+    except Exception:
+        return 1, ""
+
+def _check_singbox_running():
+    rc, _ = _cmd_out(["pgrep", "-f", "sing-box run -c /etc/sing-box/config.json"])
+    if rc == 0:
+        return True
+    if Path("/run/systemd/system").is_dir():
+        rc, _ = _cmd_out(["systemctl", "is-active", "--quiet", "sing-box"])
+        if rc == 0:
+            return True
+    rc, _ = _cmd_out(["rc-service", "sing-box", "status"])
+    return rc == 0
+
+def _listening_ports(proto):
+    flag = "-lun" if proto == "udp" else "-ltn"
+    rc, out = _cmd_out(["ss", flag])
+    ports = set()
+    if rc != 0:
+        return None
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        m = re.search(r":(\\d+)$", parts[3])
+        if m:
+            ports.add(int(m.group(1)))
+    return ports
+
+def _singbox_version():
+    rc, out = _cmd_out(["/usr/local/bin/sing-box", "version"])
+    if rc == 0 and out:
+        first = out.splitlines()[0].strip()
+        return first.replace("sing-box version ", "")
+    return ""
+
+def _system_metrics():
+    metrics = {{}}
+    try:
+        load_raw = Path("/proc/loadavg").read_text().split()
+        if load_raw:
+            metrics["load_avg"] = load_raw[0]
+    except Exception:
+        pass
+    try:
+        uptime_raw = Path("/proc/uptime").read_text().split()
+        if uptime_raw:
+            metrics["uptime_sec"] = int(float(uptime_raw[0]))
+    except Exception:
+        pass
+    try:
+        meminfo = {{}}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split(":")
+            if len(parts) == 2:
+                val = parts[1].strip().split()[0]
+                if val.isdigit():
+                    meminfo[parts[0]] = int(val)
+        total_kb = meminfo.get("MemTotal", 0)
+        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        if total_kb > 0:
+            metrics["mem_total_mb"] = round(total_kb / 1024)
+            metrics["mem_used_mb"] = round(max(0, total_kb - avail_kb) / 1024)
+    except Exception:
+        pass
+    return metrics
+
+singbox_running = _check_singbox_running()
+tcp_ports = _listening_ports("tcp")
+udp_ports = _listening_ports("udp")
+sb_version = _singbox_version()
+sys_metrics = _system_metrics()
+
 for item in nodes:
+    proto = str(item.get("protocol_type") or "")
+    lport = item.get("listen_port")
+    port_listening = True
+    try:
+        lport_int = int(lport) if lport else 0
+    except (TypeError, ValueError):
+        lport_int = 0
+    if lport_int > 0:
+        port_set = udp_ports if proto == "hysteria2" else tcp_ports
+        if port_set is not None:
+            port_listening = lport_int in port_set
+    if not singbox_running:
+        overall_status = "offline"
+    elif not port_listening:
+        overall_status = "degraded"
+    else:
+        overall_status = "online"
     payload = {{
         "node_id": item["node_id"],
         "agent_token": item["agent_token"],
-        "overall_status": "online",
+        "overall_status": overall_status,
+        "singbox_running": singbox_running,
+        "port_listening": port_listening,
+        "singbox_version": sb_version,
         "report_time": report_time,
         "hostname": hostname,
         "public_ip": public_ip,
         "public_port": item.get("public_port"),
         "listen_port": item.get("listen_port"),
-        "protocol_type": item.get("protocol_type"),
+        "protocol_type": proto,
         "generated_uuid": item.get("generated_uuid"),
         "generated_public_key": item.get("generated_public_key"),
         "certificate_public_key_sha256": item.get("certificate_public_key_sha256"),
         "generated_short_id": item.get("generated_short_id"),
         "selected_reality_target": item.get("selected_reality_target"),
+        **sys_metrics,
     }}
     print(json.dumps(payload, ensure_ascii=False))
 PYEOF
-sed -i "s/__REPORT_TIME__/$report_time/g; s/__HOSTNAME__/$hostname_val/g" /tmp/natctl-agent-reports.jsonl
 while IFS= read -r payload; do
   [ -n "$payload" ] || continue
   printf '%s' "$payload" | curl -fsS -H 'Content-Type: application/json' --data-binary @- {report_url} >/dev/null
-done < /tmp/natctl-agent-reports.jsonl
+done < "$tmp_file"
 """
     return script.format(
         meta_file=shell_quote(REMOTE_META_FILE),
@@ -459,8 +566,32 @@ done < /tmp/natctl-agent-reports.jsonl
     )
 
 
-def build_remote_script(node: dict, *, singbox_config: str, node_meta: str, agent_script: str, singbox_archive_url: str, singbox_archive_name: str) -> str:
+def build_remote_script(
+    node: dict,
+    *,
+    singbox_config: str,
+    node_meta: str,
+    agent_script: str,
+    singbox_archive_url: str,
+    singbox_archive_name: str,
+    singbox_assets: dict[str, dict[str, str]] | None = None,
+    listen_checks: list[tuple[str, int]] | None = None,
+) -> str:
     cron_block = "* * * * * /opt/natctl/agent/report.sh >> /opt/natctl/logs/agent.log 2>&1"
+    assets = singbox_assets or {}
+    amd64_url = assets.get("amd64", {}).get("url") or singbox_archive_url
+    arm64_url = assets.get("arm64", {}).get("url") or amd64_url
+    armv7_url = assets.get("armv7", {}).get("url") or amd64_url
+    extra_port_checks = ""
+    if listen_checks and len(listen_checks) > 1:
+        check_lines = []
+        for check_proto, check_port in listen_checks:
+            flag = "-lun" if check_proto == "hysteria2" else "-ltn"
+            check_lines.append(
+                f"          if ! ss {flag} | awk '{{print $4}}' | grep -Eq '(^|:){int(check_port)}$'; then "
+                f"echo 'ERROR: sing-box is not listening on {check_proto} port {int(check_port)}'; exit 1; fi"
+            )
+        extra_port_checks = "\n" + "\n".join(check_lines)
     openrc_script = textwrap.dedent(
         """\
         #!/sbin/openrc-run
@@ -512,7 +643,14 @@ def build_remote_script(node: dict, *, singbox_config: str, node_meta: str, agen
         if ! command -v sing-box >/dev/null 2>&1; then
           echo 'INFO: sing-box missing, downloading release package'
           rm -rf /tmp/natctl-singbox/*
-          curl -fsSL {shell_quote(singbox_archive_url)} -o /tmp/natctl-singbox/{shell_quote(singbox_archive_name)}
+          sb_arch=$(uname -m)
+          case "$sb_arch" in
+            x86_64|amd64) sb_dl_url={shell_quote(amd64_url)} ;;
+            aarch64|arm64) sb_dl_url={shell_quote(arm64_url)} ;;
+            armv7l|armv7*) sb_dl_url={shell_quote(armv7_url)} ;;
+            *) echo "ERROR: unsupported arch $sb_arch"; exit 1 ;;
+          esac
+          curl -fsSL "$sb_dl_url" -o /tmp/natctl-singbox/{shell_quote(singbox_archive_name)}
           tar -xzf /tmp/natctl-singbox/{shell_quote(singbox_archive_name)} -C /tmp/natctl-singbox
           bin_path=$(find /tmp/natctl-singbox -type f -name sing-box | head -n 1)
           if [ -z "$bin_path" ]; then
@@ -657,7 +795,7 @@ PYEOF_CERTS
             echo 'ERROR: sing-box is not listening on port {int(node["listen_port"])}'
             ss $ss_listen_args 2>/dev/null || ss $ss_check_args 2>/dev/null || true
             exit 1
-          fi
+          fi{extra_port_checks}
         fi
         if ! command -v crontab >/dev/null 2>&1; then
           echo 'ERROR: crontab is unavailable; cannot install Agent report schedule'
@@ -856,7 +994,7 @@ def build_vless_link(node: dict, *, generated_uuid: str, generated_public_key: s
 
 
 
-def run_multi_real_deploy(nodes: list[dict]) -> DeployResult:
+def run_multi_real_deploy(nodes: list[dict], *, chain_entries: list[dict[str, Any]] | None = None) -> DeployResult:
     if not nodes:
         raise DeployError("prepare", "没有可部署节点", "empty node list")
     primary_node = nodes[0]
@@ -875,6 +1013,21 @@ def run_multi_real_deploy(nodes: list[dict]) -> DeployResult:
             }
         )
     singbox_config = build_multi_singbox_config(entries)
+    if chain_entries:
+        from .chain_deployer import build_front_chain_config
+
+        cfg_obj = json.loads(singbox_config)
+        for chain_item in chain_entries:
+            try:
+                cfg_obj = build_front_chain_config(
+                    cfg_obj,
+                    chain_tag=str(chain_item["chain_tag"]),
+                    chain_uuid=str(chain_item["chain_uuid"]),
+                    backend=chain_item["backend"],
+                )
+            except Exception:
+                continue
+        singbox_config = json.dumps(cfg_obj, ensure_ascii=False, indent=2)
     node_meta = build_multi_node_meta(entries)
     agent_script = build_agent_script(primary_node)
     singbox_release = _fetch_latest_singbox()
@@ -900,6 +1053,10 @@ def run_multi_real_deploy(nodes: list[dict]) -> DeployResult:
         raw = "\n".join(logs + [f"System probe failed: {exc}"])
         raise DeployError("system_probe", "系统探测失败", raw)
     try:
+        listen_checks = [
+            (str(entry["node"].get("protocol_type") or "vless_reality_singbox"), int(entry["node"]["listen_port"]))
+            for entry in entries
+        ]
         remote_script = build_remote_script(
             primary_node,
             singbox_config=singbox_config,
@@ -907,6 +1064,8 @@ def run_multi_real_deploy(nodes: list[dict]) -> DeployResult:
             agent_script=agent_script,
             singbox_archive_url=singbox_release["url"],
             singbox_archive_name=singbox_release["name"],
+            singbox_assets=singbox_release.get("assets", {}),
+            listen_checks=listen_checks,
         )
         add("deploy", executor.run(remote_script, timeout=420))
     except Exception as exc:
@@ -929,12 +1088,16 @@ def run_multi_real_deploy(nodes: list[dict]) -> DeployResult:
             },
         )
         protocol_type = str(node.get("protocol_type") or "vless_reality_singbox")
-        if handler and protocol_type == "hysteria2":
+        if handler and protocol_type in {"hysteria2", "anytls"}:
+            cert_file = "/etc/sing-box/anytls-cert.pem" if protocol_type == "anytls" else "/etc/sing-box/hysteria2-cert.pem"
             try:
-                certificate_output = executor.run("openssl x509 -in /etc/sing-box/hysteria2-cert.pem -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
-                certificate_pin = next((line.strip() for line in certificate_output.splitlines() if line.strip() and not line.startswith("Warning:")), "")
-                certificate_sha_output = executor.run("openssl x509 -in /etc/sing-box/hysteria2-cert.pem -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
-                certificate_sha256 = next((line.strip() for line in certificate_sha_output.splitlines() if line.strip() and not line.startswith("Warning:")), "")
+                certificate_output = executor.run(f"openssl x509 -in {cert_file} -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
+                certificate_pin = first_clean_output_line(certificate_output)
+                if protocol_type == "anytls":
+                    certificate_sha_output = executor.run(f"openssl x509 -in {cert_file} -outform DER 2>/dev/null | openssl dgst -sha256 -hex 2>/dev/null | awk '{{print $2}}' | sed 's/../&:/g; s/:$//'", timeout=25)
+                else:
+                    certificate_sha_output = executor.run(f"openssl x509 -in {cert_file} -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
+                certificate_sha256 = first_clean_output_line(certificate_sha_output)
             except Exception:
                 certificate_pin = ""
                 certificate_sha256 = ""
@@ -1056,6 +1219,7 @@ def run_real_deploy(node: dict) -> DeployResult:
                 agent_script=agent_script,
                 singbox_archive_url=singbox_release["url"],
                 singbox_archive_name=singbox_release["name"],
+                singbox_assets=singbox_release.get("assets", {}),
             )
         add("deploy", executor.run(remote_script, timeout=420))
     except Exception as exc:

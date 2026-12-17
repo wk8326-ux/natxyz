@@ -14,17 +14,28 @@ class RemoteApplyError(RuntimeError):
     pass
 
 
-def _run(cmd: list[str], *, timeout: int = 60, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+def _run(
+    cmd: list[str],
+    *,
+    timeout: int = 60,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     if input_text is not None:
-        return subprocess.run(cmd, input=input_text, text=True, capture_output=True, timeout=timeout)
-    return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return subprocess.run(cmd, input=input_text, text=True, capture_output=True, timeout=timeout, env=env)
+    return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+
+
+def _ssh_env(node: dict[str, Any]) -> dict[str, str]:
+    env = os.environ.copy()
+    env["SSHPASS"] = str(node.get("ssh_password") or "")
+    return env
 
 
 def _ssh_base(node: dict[str, Any]) -> list[str]:
     return [
         "sshpass",
-        "-p",
-        str(node["ssh_password"]),
+        "-e",
         "ssh",
         "-o",
         "StrictHostKeyChecking=no",
@@ -39,8 +50,7 @@ def _ssh_base(node: dict[str, Any]) -> list[str]:
 def _scp_to(node: dict[str, Any], local_path: str, remote_path: str) -> None:
     cmd = [
         "sshpass",
-        "-p",
-        str(node["ssh_password"]),
+        "-e",
         "scp",
         "-P",
         str(node["ssh_port"]),
@@ -49,13 +59,13 @@ def _scp_to(node: dict[str, Any], local_path: str, remote_path: str) -> None:
         local_path,
         f"{node['ssh_user']}@{node['ip']}:{remote_path}",
     ]
-    proc = _run(cmd, timeout=60)
+    proc = _run(cmd, timeout=60, env=_ssh_env(node))
     if proc.returncode != 0:
         raise RemoteApplyError(f"scp failed: {proc.stderr or proc.stdout}")
 
 
 def _ssh(node: dict[str, Any], script: str, *, timeout: int = 60) -> str:
-    proc = _run(_ssh_base(node) + [script], timeout=timeout)
+    proc = _run(_ssh_base(node) + [script], timeout=timeout, env=_ssh_env(node))
     if proc.returncode != 0:
         raise RemoteApplyError(proc.stderr or proc.stdout or f"ssh command failed: {script}")
     return proc.stdout
@@ -219,13 +229,28 @@ def build_front_chain_config(config: dict[str, Any], *, chain_tag: str, chain_uu
     return cfg
 
 
-def apply_front_chain_config(front: dict[str, Any], backend: dict[str, Any], *, chain_tag: str, chain_uuid: str) -> str:
-    current = fetch_remote_singbox_config(front)
-    updated = build_front_chain_config(current, chain_tag=chain_tag, chain_uuid=chain_uuid, backend=backend)
+def strip_front_chain_config(config: dict[str, Any], *, chain_tag: str) -> dict[str, Any]:
+    cfg = json.loads(json.dumps(config))
+    outbound_tag = f"{chain_tag}-out"
+    for inbound in cfg.get("inbounds", []):
+        if inbound.get("type") == "vless" and isinstance(inbound.get("users"), list):
+            inbound["users"] = [u for u in inbound["users"] if u.get("name") != chain_tag]
+    if isinstance(cfg.get("outbounds"), list):
+        cfg["outbounds"] = [o for o in cfg["outbounds"] if o.get("tag") != outbound_tag]
+    route = cfg.get("route")
+    if isinstance(route, dict) and isinstance(route.get("rules"), list):
+        route["rules"] = [
+            r for r in route["rules"]
+            if r.get("outbound") != outbound_tag and r.get("action") != outbound_tag
+        ]
+    return cfg
+
+
+def _push_and_reload_singbox(front: dict[str, Any], updated: dict[str, Any], *, label: str) -> str:
     with tempfile.TemporaryDirectory() as td:
         local = Path(td) / "config.json"
         local.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n")
-        remote_tmp = f"/tmp/sing-box-chain-{chain_tag}.json"
+        remote_tmp = f"/tmp/sing-box-chain-{label}.json"
         _scp_to(front, str(local), remote_tmp)
 
     backup = f"/etc/sing-box/config.json.bak.chain-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
@@ -234,11 +259,23 @@ def apply_front_chain_config(front: dict[str, Any], backend: dict[str, Any], *, 
             f"sing-box check -c {shlex.quote(remote_tmp)}",
             f"cp /etc/sing-box/config.json {shlex.quote(backup)}",
             f"mv {shlex.quote(remote_tmp)} /etc/sing-box/config.json",
-            "systemctl restart sing-box || rc-service sing-box restart",
+            "(if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl restart sing-box; else rc-service sing-box restart; fi)",
             "sleep 1",
             "sing-box check -c /etc/sing-box/config.json",
-            "(systemctl is-active sing-box 2>/dev/null || rc-service sing-box status 2>/dev/null || true)",
+            "((command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active sing-box 2>/dev/null) || rc-service sing-box status 2>/dev/null || true)",
         ]
     )
     out = _ssh(front, script, timeout=60)
     return f"backup={backup}\n{out}"
+
+
+def apply_front_chain_config(front: dict[str, Any], backend: dict[str, Any], *, chain_tag: str, chain_uuid: str) -> str:
+    current = fetch_remote_singbox_config(front)
+    updated = build_front_chain_config(current, chain_tag=chain_tag, chain_uuid=chain_uuid, backend=backend)
+    return _push_and_reload_singbox(front, updated, label=chain_tag)
+
+
+def remove_front_chain_config(front: dict[str, Any], *, chain_tag: str) -> str:
+    current = fetch_remote_singbox_config(front)
+    updated = strip_front_chain_config(current, chain_tag=chain_tag)
+    return _push_and_reload_singbox(front, updated, label=f"rm-{chain_tag}")

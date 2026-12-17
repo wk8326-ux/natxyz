@@ -4,27 +4,38 @@
 <section class="panel" data-deploy-detail data-deploy-id="{{ deployment['deploy_id'] }}" data-auto-refresh="{{ 'true' if auto_refresh else 'false' }}">
   <div class="panel-head">
     <div>
-      <div class="panel-title">部署任务</div>
-      <div class="panel-subtitle">显示当前部署任务状态、日志和生成的导入链接；直连部署会通过 SSH 写入远端 sing-box 配置。</div>
+      <h2 class="panel-title">部署任务</h2>
+      <p class="panel-subtitle">直连部署会通过 SSH 写入远端 sing-box 配置；任务进行中时本页会自动刷新。</p>
     </div>
     <div class="panel-actions">
       {% if node %}
-      <a class="ghost-btn link-plain" href="/nodes/{{ node['node_id'] }}">返回节点详情</a>
+      <a class="btn link-plain" href="/nodes/{{ node['node_id'] }}">节点详情</a>
       {% endif %}
-      <a class="ghost-btn link-plain" href="/nodes">返回列表</a>
+      <a class="ghost-btn link-plain" href="/nodes">返回</a>
     </div>
   </div>
+
+  {% if deploy_steps %}
+  <div class="step-strip" aria-label="部署步骤">
+    {% for step in deploy_steps %}
+    <div class="step-item is-{{ step.state }}">
+      <span class="step-num">{{ loop.index }}</span>
+      <span>{{ step.label }}</span>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
 
   <div class="grid-two">
     <article class="panel inner-panel">
       <div class="panel-title">任务信息</div>
       <dl class="kv-list">
-        <div><dt>任务 ID</dt><dd class="mono break-all">{{ deployment['deploy_id'] }}</dd></div>
-        <div><dt>节点 ID</dt><dd class="mono break-all">{{ deployment['node_id'] }}</dd></div>
+        <div><dt>任务 ID</dt><dd class="mono break-all tabular">{{ deployment['deploy_id'] }}</dd></div>
+        <div><dt>节点 ID</dt><dd class="mono break-all tabular">{{ deployment['node_id'] }}</dd></div>
         <div><dt>动作</dt><dd>{{ deployment['action_type'] }}</dd></div>
-        <div><dt>状态</dt><dd id="deploy-result">{{ deployment['result'] }}</dd></div>
-        <div><dt>开始时间</dt><dd>{{ deployment['started_at'] }}</dd></div>
-        <div><dt>结束时间</dt><dd id="deploy-ended-at">{{ deployment['ended_at'] or '进行中' }}</dd></div>
+        <div><dt>状态</dt><dd><span class="badge {% if deployment['result'] == 'success' %}online{% elif deployment['result'] in ['pending', 'running'] %}pending{% elif deployment['result'] == 'failed' %}failed{% else %}offline{% endif %}" id="deploy-result">{{ deployment['result'] }}</span></dd></div>
+        <div><dt>开始时间</dt><dd class="tabular">{{ deployment['started_at'] }}</dd></div>
+        <div><dt>结束时间</dt><dd class="tabular" id="deploy-ended-at">{{ deployment['ended_at'] or '进行中' }}</dd></div>
         <div><dt>失败阶段</dt><dd id="deploy-failure-stage">{{ deployment['failure_stage'] or '暂无' }}</dd></div>
       </dl>
     </article>
@@ -33,7 +44,12 @@
       <div class="panel-title">产出</div>
       <dl class="kv-list">
         <div><dt>摘要日志</dt><dd id="deploy-summary-log" class="break-all">{{ deployment['summary_log'] or '暂无' }}</dd></div>
-        <div><dt>导入链接</dt><dd id="deploy-link" class="mono break-all">{{ deployment['generated_vless_link'] or '暂无' }}</dd></div>
+        <div>
+          <dt>导入链接</dt>
+          <dd>
+            <div class="mono break-all" id="deploy-link">{{ deployment['generated_vless_link'] or '暂无' }}</div>
+          </dd>
+        </div>
       </dl>
     </article>
   </div>
@@ -66,7 +82,13 @@
       const res = await fetch(`/api/deployments/${deployId}`, { headers: { 'X-Requested-With': 'fetch' } });
       if (!res.ok) return;
       const data = await res.json();
-      resultEl.textContent = data.result || 'unknown';
+      const nextStatus = data.result || 'unknown';
+      resultEl.textContent = nextStatus;
+      resultEl.className = 'badge ' + (
+        nextStatus === 'success' ? 'online' :
+        (['pending', 'running'].includes(nextStatus) ? 'pending' :
+        (nextStatus === 'failed' ? 'failed' : 'offline'))
+      );
       endedAtEl.textContent = data.ended_at || '进行中';
       failureStageEl.textContent = data.failure_stage || '暂无';
       summaryEl.textContent = data.summary_log || '暂无';

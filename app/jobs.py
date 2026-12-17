@@ -6,6 +6,8 @@ from threading import Lock
 from typing import Any
 
 from .db import (
+    get_node,
+    list_chain_nodes_for_front,
     list_direct_vless_nodes_by_endpoint,
     mark_deployment_failed,
     mark_deployment_running,
@@ -18,11 +20,12 @@ EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nat-webui-deplo
 _RUNNING_DEPLOYS: set[str] = set()
 _RUNNING_LOCK = Lock()
 
+MULTI_DEPLOY_PROTOCOLS = {"vless_reality_singbox", "hysteria2", "anytls"}
+
 
 def is_deploy_running(deploy_id: str) -> bool:
     with _RUNNING_LOCK:
         return deploy_id in _RUNNING_DEPLOYS
-
 
 
 def submit_reinstall_job(*, deploy_id: str, node: dict[str, Any]) -> None:
@@ -33,14 +36,44 @@ def submit_reinstall_job(*, deploy_id: str, node: dict[str, Any]) -> None:
     EXECUTOR.submit(_run_reinstall_job, deploy_id, node)
 
 
+def _collect_chain_entries(same_endpoint_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    chain_entries: list[dict[str, Any]] = []
+    for item in same_endpoint_nodes:
+        if item.get("protocol_type") != "vless_reality_singbox":
+            continue
+        for chain in list_chain_nodes_for_front(str(item["node_id"])):
+            chain_uuid = str(chain.get("generated_uuid") or "").strip()
+            backend_id = str(chain.get("backend_node_id") or "").strip()
+            if not (chain_uuid and backend_id):
+                continue
+            backend = get_node(backend_id)
+            if not backend:
+                continue
+            chain_entries.append(
+                {
+                    "chain_tag": f"chain-{chain['node_id']}",
+                    "chain_uuid": chain_uuid,
+                    "backend": dict(backend),
+                }
+            )
+    return chain_entries
+
 
 def _run_reinstall_job(deploy_id: str, node: dict[str, Any]) -> None:
     try:
         mark_deployment_running(deploy_id)
         try:
-            if node.get("protocol_type") == "vless_reality_singbox":
-                same_endpoint_nodes = [dict(item) for item in list_direct_vless_nodes_by_endpoint(str(node["ip"]), int(node["ssh_port"]))]
-                result = run_multi_real_deploy(same_endpoint_nodes or [node])
+            if node.get("protocol_type") in MULTI_DEPLOY_PROTOCOLS:
+                same_endpoint_nodes = [
+                    dict(item)
+                    for item in list_direct_vless_nodes_by_endpoint(str(node["ip"]), int(node["ssh_port"]))
+                ]
+                deploy_nodes = same_endpoint_nodes or [node]
+                chain_entries = _collect_chain_entries(deploy_nodes)
+                if chain_entries:
+                    result = run_multi_real_deploy(deploy_nodes, chain_entries=chain_entries)
+                else:
+                    result = run_multi_real_deploy(deploy_nodes)
             else:
                 result = run_real_deploy(node)
         except DeployError as exc:

@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
-from .config import DATA_DIR, DB_PATH
+from .config import AGENT_REPORT_MAX_PER_NODE, DATA_DIR, DB_PATH
+from .crypto import decrypt_secret, encrypt_secret
 from .regions import replace_vless_fragment
 
 
@@ -129,10 +130,32 @@ CREATE TABLE IF NOT EXISTS node_import_groups (
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
+_ENCRYPTED_NODE_FIELDS = ("ssh_password", "cf_tunnel_token", "generated_private_key", "ddns_api_token")
+
+
+def _decrypt_node_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    data = dict(row)
+    for field in _ENCRYPTED_NODE_FIELDS:
+        if field in data and data[field] is not None:
+            data[field] = decrypt_secret(str(data[field]))
+    return data
+
+
+def _decrypt_node_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [_decrypt_node_row(row) for row in rows if row is not None]  # type: ignore[misc]
+
+
 @contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error:
+        pass
     try:
         yield conn
         conn.commit()
@@ -172,6 +195,21 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "nodes", "hy2_up_mbps", "INTEGER NOT NULL DEFAULT 200")
     _ensure_column(conn, "nodes", "hy2_down_mbps", "INTEGER NOT NULL DEFAULT 1000")
     _ensure_column(conn, "nodes", "import_group_id", "TEXT")
+    _ensure_column(conn, "nodes", "ssh_host_key_fingerprint", "TEXT")
+    _ensure_column(conn, "nodes", "ddns_enabled", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "nodes", "ddns_provider", "TEXT NOT NULL DEFAULT 'cloudflare'")
+    _ensure_column(conn, "nodes", "ddns_domain", "TEXT")
+    _ensure_column(conn, "nodes", "ddns_zone_id", "TEXT")
+    _ensure_column(conn, "nodes", "ddns_record_id", "TEXT")
+    _ensure_column(conn, "nodes", "ddns_api_token", "TEXT")
+    _ensure_column(conn, "nodes", "ddns_last_ip", "TEXT")
+    _ensure_column(conn, "nodes", "ddns_last_changed_at", "TEXT")
+    _ensure_column(conn, "reality_targets", "last_probe_ok", "INTEGER")
+    _ensure_column(conn, "reality_targets", "last_probe_tls", "TEXT")
+    _ensure_column(conn, "reality_targets", "last_probe_alpn", "TEXT")
+    _ensure_column(conn, "reality_targets", "last_probe_latency_ms", "INTEGER")
+    _ensure_column(conn, "reality_targets", "last_probe_error", "TEXT")
+    _ensure_column(conn, "reality_targets", "last_probe_at", "TEXT")
 
 
 
@@ -185,6 +223,15 @@ def init_db() -> None:
         conn.execute(NODE_TAG_SCHEMA)
         conn.execute(IMPORT_GROUP_SCHEMA)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_import_groups_name ON import_groups(name)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reality_targets (
+                target_id TEXT PRIMARY KEY,
+                domain TEXT NOT NULL UNIQUE,
+                note TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
         migrate_db(conn)
         conn.execute(NODE_IMPORT_GROUP_SCHEMA)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_node_import_groups_group ON node_import_groups(group_id, node_id)")
@@ -206,6 +253,27 @@ def init_db() -> None:
             "WHERE protocol_type = 'imported_vless' AND import_group_id IS NOT NULL",
             (ts,),
         )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reality_targets (
+                target_id TEXT PRIMARY KEY,
+                domain TEXT NOT NULL UNIQUE,
+                note TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        existing_targets = conn.execute("SELECT COUNT(*) FROM reality_targets").fetchone()[0]
+        if existing_targets == 0:
+            defaults = [
+                ("rt_microsoft", "www.microsoft.com", "通用默认 / 稳定 TLS 1.3", 1),
+                ("rt_apple", "www.apple.com", "Apple 全球 CDN", 0),
+                ("rt_cloudflare", "www.cloudflare.com", "Cloudflare 边缘节点", 0),
+                ("rt_amazon", "www.amazon.com", "Amazon 站点", 0),
+            ]
+            conn.executemany(
+                "INSERT OR IGNORE INTO reality_targets (target_id, domain, note, is_default, created_at) VALUES (?, ?, ?, ?, ?)",
+                [(tid, dom, note, is_def, ts) for tid, dom, note, is_def in defaults],
+            )
 
 
 
@@ -274,9 +342,9 @@ def delete_import_group(group_id: str) -> bool:
 
 
 
-def list_nodes() -> list[sqlite3.Row]:
+def list_nodes() -> list[dict[str, Any]]:
     with get_conn() as conn:
-        return conn.execute(
+        return _decrypt_node_rows(conn.execute(
             """
             SELECT
                 nodes.*,
@@ -295,13 +363,13 @@ def list_nodes() -> list[sqlite3.Row]:
             LEFT JOIN nodes AS backend ON nodes.backend_node_id = backend.node_id
             ORDER BY nodes.updated_at DESC, nodes.created_at DESC
             """
-        ).fetchall()
+        ).fetchall())
 
 
 
-def list_direct_vless_nodes() -> list[sqlite3.Row]:
+def list_direct_vless_nodes() -> list[dict[str, Any]]:
     with get_conn() as conn:
-        return conn.execute(
+        return _decrypt_node_rows(conn.execute(
             """
             SELECT nodes.*,
                    COALESCE(
@@ -315,12 +383,12 @@ def list_direct_vless_nodes() -> list[sqlite3.Row]:
               AND TRIM(COALESCE(last_vless_link, '')) != ''
             ORDER BY updated_at DESC, created_at DESC
             """
-        ).fetchall()
+        ).fetchall())
 
 
-def list_chain_backend_nodes() -> list[sqlite3.Row]:
+def list_chain_backend_nodes() -> list[dict[str, Any]]:
     with get_conn() as conn:
-        return conn.execute(
+        return _decrypt_node_rows(conn.execute(
             """
             SELECT * FROM nodes
             WHERE protocol_type IN ('vless_reality_singbox', 'imported_vless')
@@ -329,10 +397,27 @@ def list_chain_backend_nodes() -> list[sqlite3.Row]:
               AND TRIM(COALESCE(last_vless_link, '')) != ''
             ORDER BY updated_at DESC, created_at DESC
             """
-        ).fetchall()
+        ).fetchall())
 
 
-def list_subscribable_nodes(protocol_type: str | Sequence[str] | None = None) -> list[sqlite3.Row]:
+def list_chain_nodes_for_front(front_node_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        return _decrypt_node_rows(
+            conn.execute(
+                """
+                SELECT * FROM nodes
+                WHERE protocol_type = 'vless_chain'
+                  AND front_node_id = ?
+                  AND TRIM(COALESCE(generated_uuid, '')) != ''
+                  AND TRIM(COALESCE(backend_node_id, '')) != ''
+                ORDER BY created_at ASC
+                """,
+                (front_node_id,),
+            ).fetchall()
+        )
+
+
+def list_subscribable_nodes(protocol_type: str | Sequence[str] | None = None) -> list[dict[str, Any]]:
     query = """
         SELECT
             nodes.*,
@@ -353,24 +438,23 @@ def list_subscribable_nodes(protocol_type: str | Sequence[str] | None = None) ->
         params.extend(protocol_types)
     query += " ORDER BY updated_at DESC, created_at DESC"
     with get_conn() as conn:
-        return conn.execute(query, tuple(params)).fetchall()
+        return _decrypt_node_rows(conn.execute(query, tuple(params)).fetchall())
 
 
-
-
-
-def list_direct_vless_nodes_by_endpoint(ip: str, ssh_port: int) -> list[sqlite3.Row]:
+def list_direct_vless_nodes_by_endpoint(ip: str, ssh_port: int) -> list[dict[str, Any]]:
     with get_conn() as conn:
-        return conn.execute(
-            """
-            SELECT * FROM nodes
-            WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2')
-              AND ip = ?
-              AND ssh_port = ?
-            ORDER BY created_at ASC, updated_at ASC
-            """,
-            (ip, ssh_port),
-        ).fetchall()
+        return _decrypt_node_rows(
+            conn.execute(
+                """
+                SELECT * FROM nodes
+                WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls')
+                  AND ip = ?
+                  AND ssh_port = ?
+                ORDER BY created_at ASC, updated_at ASC
+                """,
+                (ip, ssh_port),
+            ).fetchall()
+        )
 
 
 def find_direct_vless_port_conflict(
@@ -379,10 +463,10 @@ def find_direct_vless_port_conflict(
     listen_port: int,
     *,
     exclude_node_id: str | None = None,
-) -> sqlite3.Row | None:
+) -> dict[str, Any] | None:
     query = """
         SELECT * FROM nodes
-        WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2')
+        WHERE protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls')
           AND ip = ?
           AND (public_port = ? OR listen_port = ?)
     """
@@ -392,12 +476,12 @@ def find_direct_vless_port_conflict(
         params.append(exclude_node_id)
     query += " ORDER BY updated_at DESC, created_at DESC LIMIT 1"
     with get_conn() as conn:
-        return conn.execute(query, tuple(params)).fetchone()
+        return _decrypt_node_row(conn.execute(query, tuple(params)).fetchone())
 
 
-def get_node(node_id: str) -> sqlite3.Row | None:
+def get_node(node_id: str) -> dict[str, Any] | None:
     with get_conn() as conn:
-        return conn.execute(
+        return _decrypt_node_row(conn.execute(
             """
             SELECT
                 nodes.*,
@@ -417,18 +501,17 @@ def get_node(node_id: str) -> sqlite3.Row | None:
             WHERE nodes.node_id = ?
             """,
             (node_id,),
-        ).fetchone()
+        ).fetchone())
 
 
-
-def find_node_by_endpoint(ip: str, ssh_port: int, exclude_node_id: str | None = None) -> sqlite3.Row | None:
-    query = "SELECT * FROM nodes WHERE ip = ? AND ssh_port = ? AND protocol_type IN ('vless_reality_singbox', 'hysteria2')"
+def find_node_by_endpoint(ip: str, ssh_port: int, exclude_node_id: str | None = None) -> dict[str, Any] | None:
+    query = "SELECT * FROM nodes WHERE ip = ? AND ssh_port = ? AND protocol_type IN ('vless_reality_singbox', 'hysteria2', 'anytls')"
     params: list[Any] = [ip, ssh_port]
     if exclude_node_id:
         query += " AND node_id != ?"
         params.append(exclude_node_id)
     with get_conn() as conn:
-        return conn.execute(query, tuple(params)).fetchone()
+        return _decrypt_node_row(conn.execute(query, tuple(params)).fetchone())
 
 
 
@@ -558,9 +641,13 @@ def redact_sensitive_text(text: str | None) -> str:
             """
         ).fetchall():
             for key in ["ssh_password", "cf_tunnel_token", "generated_private_key", "generated_uuid", "last_vless_link"]:
-                item = str(row[key] or "").strip()
-                if len(item) >= 6:
-                    replacements.add(item)
+                raw_item = str(row[key] or "").strip()
+                if len(raw_item) >= 6:
+                    replacements.add(raw_item)
+                if key in _ENCRYPTED_NODE_FIELDS and raw_item:
+                    plain_item = decrypt_secret(raw_item).strip()
+                    if len(plain_item) >= 6:
+                        replacements.add(plain_item)
         for key in ["subscription_token", "subscription_previous_token"]:
             item = _get_setting(conn, key)
             if item and len(item) >= 6:
@@ -604,7 +691,7 @@ def create_node_record(payload: dict[str, Any]) -> str:
                 payload["ip"],
                 payload["ssh_port"],
                 payload["ssh_user"],
-                payload["ssh_password"],
+                encrypt_secret(payload["ssh_password"]),
                 protocol_type,
                 payload.get("front_node_id"),
                 payload.get("backend_node_id"),
@@ -614,12 +701,12 @@ def create_node_record(payload: dict[str, Any]) -> str:
                 payload["listen_port"],
                 payload.get("selected_reality_target"),
                 payload.get("generated_uuid"),
-                payload.get("generated_private_key"),
+                encrypt_secret(payload.get("generated_private_key")) if payload.get("generated_private_key") else payload.get("generated_private_key"),
                 payload.get("generated_public_key"),
                 payload.get("generated_short_id"),
                 payload.get("last_vless_link", ""),
                 payload.get("cf_host"),
-                payload.get("cf_tunnel_token"),
+                encrypt_secret(payload.get("cf_tunnel_token")) if payload.get("cf_tunnel_token") else payload.get("cf_tunnel_token"),
                 payload.get("ws_port") or 8080,
                 payload.get("ws_path") or "/",
                 payload.get("hy2_up_mbps") or 200,
@@ -687,7 +774,7 @@ def update_node_record(node_id: str, payload: dict[str, Any]) -> None:
                 payload["ip"],
                 payload["ssh_port"],
                 payload["ssh_user"],
-                payload["ssh_password"],
+                encrypt_secret(payload["ssh_password"]),
                 payload.get("protocol_type"),
                 payload.get("front_node_id"),
                 payload.get("backend_node_id"),
@@ -700,7 +787,7 @@ def update_node_record(node_id: str, payload: dict[str, Any]) -> None:
                 payload.get("selected_reality_target"),
                 payload.get("last_vless_link"),
                 payload.get("cf_host"),
-                payload.get("cf_tunnel_token"),
+                encrypt_secret(payload.get("cf_tunnel_token")) if payload.get("cf_tunnel_token") else payload.get("cf_tunnel_token"),
                 payload.get("ws_port") or 8080,
                 payload.get("ws_path") or "/",
                 payload.get("hy2_up_mbps") or 200,
@@ -861,6 +948,20 @@ def ingest_agent_report(node_id: str, overall_status: str, payload_json: str, *,
             """,
             (overall_status, report_time, payload_json, now_iso(), node_id),
         )
+        if AGENT_REPORT_MAX_PER_NODE > 0:
+            conn.execute(
+                """
+                DELETE FROM agent_reports
+                WHERE node_id = ?
+                  AND report_id NOT IN (
+                      SELECT report_id FROM agent_reports
+                      WHERE node_id = ?
+                      ORDER BY report_id DESC
+                      LIMIT ?
+                  )
+                """,
+                (node_id, node_id, AGENT_REPORT_MAX_PER_NODE),
+            )
 
 
 
@@ -1100,7 +1201,7 @@ def update_node_generated_fields(
             (
                 selected_reality_target,
                 generated_uuid,
-                generated_private_key,
+                encrypt_secret(generated_private_key) if generated_private_key else "",
                 generated_public_key,
                 generated_short_id,
                 last_vless_link,
@@ -1186,21 +1287,13 @@ def mark_node_deployed_from_report(node_id: str, payload: dict[str, Any]) -> Non
         if not node:
             return
         node_name = node["name"] or node_id
-        last_vless_link = node["last_vless_link"] or ""
+        last_vless_link = str(node["last_vless_link"] or "").strip()
+        if last_vless_link:
+            # Already deployed: do not let agent reports overwrite panel-managed link/keys
+            return
         if not selected_reality_target:
             selected_reality_target = "www.example.com"
-        generated_values_changed = any([
-            generated_uuid and generated_uuid != (node["generated_uuid"] or ""),
-            generated_public_key and generated_public_key != (node["generated_public_key"] or ""),
-            generated_short_id and generated_short_id != (node["generated_short_id"] or ""),
-        ])
-        link_values_stale = bool(last_vless_link) and any([
-            generated_uuid and generated_uuid not in last_vless_link,
-            generated_public_key and generated_public_key not in last_vless_link,
-            generated_short_id and generated_short_id not in last_vless_link,
-        ])
-        if not last_vless_link or generated_values_changed or link_values_stale:
-            last_vless_link = build_report_link()
+        last_vless_link = build_report_link()
         conn.execute(
             """
             UPDATE nodes
@@ -1232,3 +1325,145 @@ def get_deployment(deploy_id: str) -> sqlite3.Row | None:
             "SELECT * FROM deployments WHERE deploy_id = ?",
             (deploy_id,),
         ).fetchone()
+
+
+def list_reality_targets() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM reality_targets ORDER BY is_default DESC, domain ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_reality_target(domain: str, note: str = "", *, is_default: bool = False) -> str:
+    clean_domain = str(domain or "").strip().lower().rstrip(".")
+    if not clean_domain:
+        raise ValueError("域名不能为空")
+    clean_note = str(note or "").strip()[:80]
+    target_id = f"rt_{uuid.uuid4().hex[:10]}"
+    ts = now_iso()
+    with get_conn() as conn:
+        if is_default:
+            conn.execute("UPDATE reality_targets SET is_default = 0")
+        conn.execute(
+            "INSERT INTO reality_targets (target_id, domain, note, is_default, created_at) VALUES (?, ?, ?, ?, ?)",
+            (target_id, clean_domain, clean_note, 1 if is_default else 0, ts),
+        )
+    return target_id
+
+
+def delete_reality_target(target_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM reality_targets WHERE target_id = ?", (target_id,))
+        return cur.rowcount > 0
+
+
+def update_node_ssh_host_key_fingerprint(node_id: str, fingerprint: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE nodes SET ssh_host_key_fingerprint = ?, updated_at = ? WHERE node_id = ?",
+            (str(fingerprint or "").strip(), now_iso(), node_id),
+        )
+
+
+def rotate_node_agent_token(node_id: str) -> str:
+    new_token = build_agent_token()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE nodes SET agent_token = ?, updated_at = ? WHERE node_id = ?",
+            (new_token, now_iso(), node_id),
+        )
+    return new_token
+
+
+def list_recent_agent_reports(node_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT report_time, overall_status, payload_json FROM agent_reports "
+            "WHERE node_id = ? ORDER BY report_time DESC LIMIT ?",
+            (node_id, int(limit)),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def set_default_reality_target(target_id: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute("SELECT target_id FROM reality_targets WHERE target_id = ?", (target_id,)).fetchone()
+        if not row:
+            return False
+        conn.execute("UPDATE reality_targets SET is_default = 0")
+        conn.execute("UPDATE reality_targets SET is_default = 1 WHERE target_id = ?", (target_id,))
+        return True
+
+
+def save_reality_probe_result(domain: str, result: dict[str, Any]) -> None:
+    clean_domain = str(domain or "").strip().lower().rstrip(".")
+    if not clean_domain:
+        return
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE reality_targets
+            SET last_probe_ok = ?,
+                last_probe_tls = ?,
+                last_probe_alpn = ?,
+                last_probe_latency_ms = ?,
+                last_probe_error = ?,
+                last_probe_at = ?
+            WHERE domain = ?
+            """,
+            (
+                1 if result.get("ok") else 0,
+                str(result.get("tls_version") or ""),
+                str(result.get("alpn") or ""),
+                int(result["latency_ms"]) if result.get("latency_ms") is not None else None,
+                str(result.get("error") or "")[:200],
+                now_iso(),
+                clean_domain,
+            ),
+        )
+
+
+def update_node_ddns_config(
+    node_id: str,
+    *,
+    ddns_enabled: bool,
+    ddns_provider: str,
+    ddns_domain: str,
+    ddns_zone_id: str,
+    ddns_api_token: str | None = None,
+) -> None:
+    fields = [
+        "ddns_enabled = ?",
+        "ddns_provider = ?",
+        "ddns_domain = ?",
+        "ddns_zone_id = ?",
+        "updated_at = ?",
+    ]
+    values: list[Any] = [
+        1 if ddns_enabled else 0,
+        str(ddns_provider or "cloudflare").strip()[:32],
+        str(ddns_domain or "").strip()[:253],
+        str(ddns_zone_id or "").strip()[:120],
+        now_iso(),
+    ]
+    if ddns_api_token is not None and str(ddns_api_token).strip():
+        fields.append("ddns_api_token = ?")
+        values.append(encrypt_secret(str(ddns_api_token).strip()))
+    values.append(node_id)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE nodes SET {', '.join(fields)} WHERE node_id = ?", tuple(values))
+
+
+def update_node_ddns_state(node_id: str, *, last_ip: str, record_id: str = "") -> None:
+    with get_conn() as conn:
+        if record_id:
+            conn.execute(
+                "UPDATE nodes SET ddns_last_ip = ?, ddns_record_id = ?, ddns_last_changed_at = ?, updated_at = ? WHERE node_id = ?",
+                (last_ip, record_id, now_iso(), now_iso(), node_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE nodes SET ddns_last_ip = ?, ddns_last_changed_at = ?, updated_at = ? WHERE node_id = ?",
+                (last_ip, now_iso(), now_iso(), node_id),
+            )

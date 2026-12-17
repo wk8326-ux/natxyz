@@ -26,6 +26,7 @@ NAT_WEBUI_ADMIN_PASSWORD='$PASSWORD'
 NAT_WEBUI_HOST='0.0.0.0'
 NAT_WEBUI_PORT='8788'
 EOF
+  chmod 600 .env.runtime
   echo "Created .env.runtime"
   echo "Default login: admin / $PASSWORD"
 else

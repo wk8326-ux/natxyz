@@ -6,33 +6,97 @@
     <div class="panel-title detail-title-row">
       <span>{{ node['name'] }}</span>
       {% if is_chain %}
-      <span class="node-kind-icon" title="链式节点" aria-label="链式节点">⛓</span>
+      <span class="node-kind-icon" title="链式节点" aria-label="链式节点">
+        <svg class="ui-icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+      </span>
       {% endif %}
+      <span class="badge {{ badge_class }}">{{ badge_text }}</span>
     </div>
-    <div class="panel-subtitle">
+    <div class="panel-subtitle mono tabular">
       {% if is_chain %}
-      链式节点 · 前置 {{ node['front_node_name'] or '-' }} → 后端 {{ node['backend_node_name'] or '-' }}
+      链式 · {{ node['front_node_name'] or '-' }} → {{ node['backend_node_name'] or '-' }}
       {% elif is_import %}
-      仅导入 · {{ node['ip'] or '-' }}{% if node['public_port'] %}:{{ node['public_port'] }}{% endif %}
+      导入 · {{ node['ip'] or '-' }}{% if node['public_port'] %}:{{ node['public_port'] }}{% endif %}
       {% elif is_tunnel %}
-      tunnel · {{ node['cf_host'] or '-' }}
+      Tunnel · {{ node['cf_host'] or '-' }}
       {% else %}
-      {{ node['ip'] }} · {{ node['protocol_type'] }}
+      {{ node['ip'] }} · {{ protocol_label }}
       {% endif %}
     </div>
   </div>
   <div class="detail-actions">
-    <button class="icon-btn" type="button" title="复制链接" aria-label="复制链接" onclick='copyText({{ display_vless_link | tojson }}, this)' {% if not display_vless_link %}disabled{% endif %}>⧉</button>
+    <button class="btn" type="button" title="复制链接" aria-label="复制链接" onclick='copyText({{ display_vless_link | tojson }}, this)' {% if not display_vless_link %}disabled{% endif %}>
+      <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+      <span>复制</span>
+    </button>
     {% if not is_import %}
-    <form method="post" action="/nodes/{{ node['node_id'] }}/reinstall" style="display:inline;">
-      <button class="icon-btn" type="submit" title="{% if node['generated_uuid'] %}重新部署{% else %}开始部署{% endif %}" aria-label="{% if node['generated_uuid'] %}重新部署{% else %}开始部署{% endif %}">↻</button>
+    <form method="post" action="/nodes/{{ node['node_id'] }}/reinstall" style="display:inline;margin:0;">
+      <button class="btn btn-primary" type="submit" title="{% if node['generated_uuid'] %}重新部署{% else %}开始部署{% endif %}">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>{% if node['generated_uuid'] %}重装{% else %}部署{% endif %}</span>
+      </button>
     </form>
     {% endif %}
-    <a class="icon-btn link-plain" href="/nodes/{{ node['node_id'] }}/edit" title="编辑" aria-label="编辑">✎</a>
-    <a class="icon-btn link-plain" href="/nodes" title="返回列表" aria-label="返回列表">←</a>
-    <span class="badge {{ badge_class }}">{{ badge_text }}</span>
+    <a class="btn link-plain" href="/nodes/{{ node['node_id'] }}/edit">编辑</a>
+    <a class="ghost-btn link-plain" href="/nodes">返回</a>
   </div>
 </section>
+
+{% if not is_import and telemetry and telemetry.summary %}
+<section class="kpi-strip" aria-label="运行监控">
+  <div class="kpi-item">
+    <span class="kpi-label">sing-box 进程</span>
+    <span class="kpi-value{% if telemetry.singbox_running %} is-success{% elif telemetry.singbox_running == false %} is-danger{% endif %}">
+      {% if telemetry.singbox_running is none %}—{% elif telemetry.singbox_running %}运行中{% else %}未运行{% endif %}
+    </span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">端口监听</span>
+    <span class="kpi-value{% if telemetry.port_listening %} is-success{% elif telemetry.port_listening == false %} is-danger{% endif %}">
+      {% if telemetry.port_listening is none %}—{% elif telemetry.port_listening %}正常{% else %}未监听{% endif %}
+    </span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">系统负载</span>
+    <span class="kpi-value mono">{{ telemetry.load_avg or '—' }}</span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">内存使用</span>
+    <span class="kpi-value mono">{% if telemetry.mem_total_mb %}{{ telemetry.mem_used_mb or 0 }} / {{ telemetry.mem_total_mb }} MB{% else %}—{% endif %}</span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">sing-box 版本</span>
+    <span class="kpi-value mono">{{ telemetry.singbox_version or '—' }}</span>
+  </div>
+</section>
+{% endif %}
+
+{% if not is_import and sparklines %}
+<section class="sparkline-grid" aria-label="历史监控趋势">
+  {% if sparklines.mem_points %}
+  <div class="sparkline-card">
+    <div class="sparkline-head">
+      <span>内存占用趋势（最近 {{ sparklines.mem_count }} 次）</span>
+      <span class="mono tabular">{{ sparklines.mem_latest }}% · 峰值 {{ sparklines.mem_max }}%</span>
+    </div>
+    <svg class="sparkline-svg" viewBox="0 0 240 44" preserveAspectRatio="none" role="img" aria-label="内存占用趋势">
+      <polyline fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" points="{{ sparklines.mem_points }}"/>
+    </svg>
+  </div>
+  {% endif %}
+  {% if sparklines.load_points %}
+  <div class="sparkline-card">
+    <div class="sparkline-head">
+      <span>系统负载趋势（最近 {{ sparklines.load_count }} 次）</span>
+      <span class="mono tabular">{{ sparklines.load_latest }} · 峰值 {{ sparklines.load_max }}</span>
+    </div>
+    <svg class="sparkline-svg" viewBox="0 0 240 44" preserveAspectRatio="none" role="img" aria-label="系统负载趋势">
+      <polyline fill="none" stroke="var(--text-2)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" points="{{ sparklines.load_points }}"/>
+    </svg>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
 
 <section class="grid-two">
   <article class="panel">
@@ -46,25 +110,25 @@
       {% elif is_import %}
       <div><dt>类型</dt><dd>仅导入节点</dd></div>
       <div><dt>节点名</dt><dd>{{ node['name'] }}</dd></div>
-      <div><dt>协议</dt><dd>{{ protocol_label }}</dd></div>
-      <div><dt>地址</dt><dd>{% if node['ip'] %}{{ node['ip'] }}{% if node['public_port'] %}:{{ node['public_port'] }}{% endif %}{% else %}从导入链接解析{% endif %}</dd></div>
+      <div><dt>协议</dt><dd><span class="badge proto">{{ protocol_label }}</span></dd></div>
+      <div><dt>地址</dt><dd class="mono tabular">{% if node['ip'] %}{{ node['ip'] }}{% if node['public_port'] %}:{{ node['public_port'] }}{% endif %}{% else %}从导入链接解析{% endif %}</dd></div>
       {% else %}
       <div><dt>节点名</dt><dd>{{ node['name'] }}</dd></div>
-      <div><dt>协议</dt><dd>{{ protocol_label }}</dd></div>
-      <div><dt>NAT IP</dt><dd>{{ node['ip'] }}</dd></div>
-      <div><dt>SSH</dt><dd>{{ node['ssh_user'] }}@{{ node['ip'] }}:{{ node['ssh_port'] }}</dd></div>
+      <div><dt>协议</dt><dd><span class="badge proto">{{ protocol_label }}</span></dd></div>
+      <div><dt>NAT IP</dt><dd class="mono tabular">{{ node['ip'] }}</dd></div>
+      <div><dt>SSH</dt><dd class="mono tabular">{{ node['ssh_user'] }}@{{ node['ip'] }}:{{ node['ssh_port'] }}</dd></div>
       {% if is_tunnel %}
       <div><dt>应用路由域名</dt><dd class="mono break-all">{{ node['cf_host'] or '暂无' }}</dd></div>
-      <div><dt>本地 WS 端口</dt><dd>{{ node['ws_port'] or 8080 }}</dd></div>
-      <div><dt>Tunnel token</dt><dd><button class="ghost-btn" type="button" onclick='copyText({{ (node["cf_tunnel_token"] or "") | tojson }}, this)' {% if not node['cf_tunnel_token'] %}disabled{% endif %}>复制 token</button> <span class="field-note">{% if node['cf_tunnel_token'] %}已配置，默认隐藏{% else %}未配置{% endif %}</span></dd></div>
+      <div><dt>本地 WS 端口</dt><dd class="mono tabular">{{ node['ws_port'] or 8080 }}</dd></div>
+      <div><dt>Tunnel token</dt><dd><button class="small-btn ghost-btn" type="button" onclick='copyText({{ (node["cf_tunnel_token"] or "") | tojson }}, this)' {% if not node['cf_tunnel_token'] %}disabled{% endif %}>复制</button> <span class="field-note">{% if node['cf_tunnel_token'] %}已加密保存，默认隐藏{% else %}未配置{% endif %}</span></dd></div>
       {% else %}
-      <div><dt>公网端口</dt><dd>{{ node['public_port'] }}</dd></div>
-      <div><dt>监听端口</dt><dd>{{ node['listen_port'] }}</dd></div>
+      <div><dt>公网端口</dt><dd class="mono tabular">{{ node['public_port'] }}</dd></div>
+      <div><dt>监听端口</dt><dd class="mono tabular">{{ node['listen_port'] }}</dd></div>
       {% endif %}
       {% endif %}
       {% if not is_import %}
-      <div><dt>Agent Token</dt><dd class="mono break-all">{{ node['agent_token'] }}</dd></div>
-      <div><dt>最后在线</dt><dd>{{ node['last_seen_at'] or '暂无' }}</dd></div>
+      <div><dt>Agent Token</dt><dd style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="mono break-all">{{ node['agent_token'] }}</span><form method="post" action="/nodes/{{ node['node_id'] }}/rotate-agent-token" onsubmit="return confirm('重置 Agent Token 后，需要重新部署节点以同步新 Token。确定继续？');" style="margin:0;"><button class="small-btn ghost-btn" type="submit">重置</button></form></dd></div>
+      <div><dt>最后在线</dt><dd class="tabular">{{ node['last_seen_at'] or '暂无' }}</dd></div>
       {% endif %}
     </dl>
   </article>
@@ -75,34 +139,30 @@
     <dl class="kv-list">
       {% if is_tunnel %}
       <div><dt>本地服务</dt><dd>sing-box + cloudflared</dd></div>
-      <div><dt>WS Path</dt><dd>{{ node['ws_path'] or '/' }}</dd></div>
+      <div><dt>WS Path</dt><dd class="mono">{{ node['ws_path'] or '/' }}</dd></div>
       <div><dt>UUID</dt><dd class="mono break-all">{{ node['generated_uuid'] or '暂无' }}</dd></div>
       {% else %}
-      <div><dt>Reality 目标</dt><dd>{{ node['selected_reality_target'] or '暂无' }}</dd></div>
+      <div><dt>SNI / 目标域名</dt><dd class="mono">{{ node['selected_reality_target'] or '暂无' }}</dd></div>
       <div><dt>{% if is_chain %}链式 UUID{% else %}UUID{% endif %}</dt><dd class="mono break-all">{{ node['generated_uuid'] or '暂无' }}</dd></div>
       <div><dt>Public Key</dt><dd class="mono break-all">{{ node['generated_public_key'] or '暂无' }}</dd></div>
       <div><dt>Short ID</dt><dd class="mono break-all">{{ node['generated_short_id'] or '暂无' }}</dd></div>
       {% endif %}
-      <div><dt>导入链接</dt><dd class="mono break-all">{{ display_vless_link or '暂无成功部署链接' }}</dd></div>
-      {% if display_vless_link %}
-      <div><dt>查看参数</dt><dd><a class="ghost-btn link-plain" href="/deployments/{{ latest_deploy_id or '' }}">查看最近部署任务</a></dd></div>
+      <div><dt>节点链接</dt><dd class="mono break-all">{{ display_vless_link or '暂无成功部署链接' }}</dd></div>
+      {% if latest_deploy_id %}
+      <div><dt>任务日志</dt><dd><a class="small-btn btn link-plain" href="/deployments/{{ latest_deploy_id }}">查看最近部署</a></dd></div>
       {% endif %}
     </dl>
+  </article>
+  {% else %}
+  <article class="panel">
+    <div class="panel-title">导入链接</div>
+    <pre class="code-box">{{ display_vless_link or '暂无导入链接' }}</pre>
   </article>
   {% endif %}
 </section>
 
+{% if not is_import %}
 <section class="grid-two">
-  {% if not is_import %}
-  <article class="panel">
-    <div class="panel-title">最近上报</div>
-    {% if report %}
-    <pre class="code-box">{{ report | tojson(indent=2) }}</pre>
-    {% else %}
-    <div class="empty-box">暂无 agent 上报</div>
-    {% endif %}
-  </article>
-
   <article class="panel">
     <div class="panel-title">最近部署记录</div>
     {% if deployments %}
@@ -111,7 +171,7 @@
       <div class="deploy-item">
         <div class="deploy-top">
           <strong>{{ item['action_type'] }}</strong>
-          <span>{{ item['result'] }}</span>
+          <span class="badge {% if item['result'] == 'success' %}online{% elif item['result'] in ['pending', 'running'] %}pending{% elif item['result'] == 'failed' %}failed{% else %}offline{% endif %}">{{ item['result'] }}</span>
         </div>
         <div class="deploy-meta">{{ item['started_at'] }} → {{ item['ended_at'] or '进行中' }}</div>
         <div class="deploy-log">{{ item['summary_log'] or '暂无摘要日志' }}</div>
@@ -122,11 +182,77 @@
     <div class="empty-box">暂无部署记录</div>
     {% endif %}
   </article>
-  {% else %}
-  <article class="panel full-span">
-    <div class="panel-title">导入链接</div>
-    <div class="mono break-all">{{ display_vless_link or '暂无导入链接' }}</div>
+
+  <article class="panel">
+    <div class="panel-title">Agent 上报原始数据</div>
+    {% if report %}
+    <details class="accordion" open>
+      <summary>展开 / 折叠 JSON</summary>
+      <pre class="code-box">{{ report | tojson(indent=2) }}</pre>
+    </details>
+    {% else %}
+    <div class="empty-box">暂无 Agent 上报数据</div>
+    {% endif %}
   </article>
-  {% endif %}
 </section>
+{% endif %}
+{% if not is_import and not is_chain %}
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <div class="panel-title">动态 IP / 家宽 DDNS</div>
+      <div class="panel-subtitle">
+        {% if node['ddns_enabled'] %}
+        已启用（{{ node['ddns_provider'] or 'cloudflare' }}）· 域名 <span class="mono">{{ node['ddns_domain'] or '未填写' }}</span>
+        {% if node['ddns_last_ip'] %} · 最近解析 <span class="mono tabular">{{ node['ddns_last_ip'] }}</span>{% endif %}
+        {% else %}
+        未启用。开启后 Agent 上报时会自动检测公网 IP 变更并更新 DNS 记录。
+        {% endif %}
+      </div>
+    </div>
+    {% if node['ddns_enabled'] %}
+    <span class="badge online">已启用</span>
+    {% else %}
+    <span class="badge offline">未启用</span>
+    {% endif %}
+  </div>
+  <details class="accordion">
+    <summary>展开 / 折叠 DDNS 配置</summary>
+    <form method="post" action="/nodes/{{ node['node_id'] }}/ddns" class="stack-form" style="margin-top:8px;">
+      <div class="form-grid">
+        <label style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;" class="full-span">
+          <input type="checkbox" name="ddns_enabled" value="1" {% if node['ddns_enabled'] %}checked{% endif %}>
+          <span>启用自动 DDNS 同步</span>
+        </label>
+        <label>
+          <span>提供商</span>
+          <select name="ddns_provider">
+            <option value="cloudflare" {% if (node['ddns_provider'] or 'cloudflare') == 'cloudflare' %}selected{% endif %}>Cloudflare API</option>
+            <option value="webhook" {% if node['ddns_provider'] == 'webhook' %}selected{% endif %}>通用 Webhook</option>
+          </select>
+        </label>
+        <label>
+          <span>DDNS 域名</span>
+          <input type="text" name="ddns_domain" value="{{ node['ddns_domain'] or '' }}" placeholder="home.example.com">
+        </label>
+        <label>
+          <span>Cloudflare Zone ID（Webhook 可留空）</span>
+          <input type="text" name="ddns_zone_id" value="{{ node['ddns_zone_id'] or '' }}" placeholder="可选">
+        </label>
+        <label>
+          <span>API Token / Webhook URL</span>
+          <input type="password" name="ddns_api_token" value="" autocomplete="new-password" placeholder="{% if node['ddns_api_token'] %}已加密保存，留空保持不变{% else %}输入 Token 或包含 {domain}/{ip} 的 URL{% endif %}">
+        </label>
+      </div>
+      {% if node['ddns_last_changed_at'] %}
+      <div class="field-note tabular">上次 IP 变更时间：{{ node['ddns_last_changed_at'] }}</div>
+      {% endif %}
+      <div class="form-footer">
+        <button class="btn-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </details>
+</section>
+{% endif %}
+
 {% endblock %}

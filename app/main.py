@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import base64
+from contextlib import asynccontextmanager
 import ipaddress
 import json
+from urllib.parse import urlparse
 import re
+import secrets
 import sqlite3
 import urllib.parse
 import uuid
@@ -14,12 +17,16 @@ from fastapi import FastAPI, Form, Request, Query
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import protocols as _protocols
-from .auth import login_required, verify_login
-from .chain_deployer import apply_front_chain_config
-from .config import AGENT_REPORT_PATH, APP_DIR, APP_NAME, SESSION_COOKIE, SESSION_SECRET, STATUS_STALE_MINUTES
+from .auth import get_client_ip, login_rate_limiter, login_required, sanitize_return_to, verify_login
+from .chain_deployer import apply_front_chain_config, remove_front_chain_config
+from .config import AGENT_REPORT_PATH, APP_DIR, APP_NAME, HTTPS_ONLY, PUBLIC_BASE_URL, SESSION_COOKIE, SESSION_SECRET, STATUS_STALE_MINUTES
+from .reality_probe import probe_reality_target, normalize_target_domain, is_valid_public_domain
+from .ddns import is_public_ip, update_cloudflare_dns_record, trigger_webhook_ddns
+from .singbox_sub import build_singbox_profile_json
 from .db import (
     DB_PATH,
     create_demo_node,
@@ -38,6 +45,15 @@ from .db import (
     get_subscription_token_state,
     redact_sensitive_text,
     rotate_subscription_token,
+    rotate_node_agent_token,
+    list_reality_targets,
+    create_reality_target,
+    delete_reality_target,
+    list_recent_agent_reports,
+    set_default_reality_target,
+    save_reality_probe_result,
+    update_node_ddns_config,
+    update_node_ddns_state,
     ingest_agent_report,
     init_db,
     list_chain_backend_nodes,
@@ -60,21 +76,64 @@ from .db import (
 from .jobs import is_deploy_running, submit_reinstall_job
 from .regions import country_code_to_badge, country_code_to_flag, lookup_region_by_host, region_from_node, replace_vless_fragment, vless_remark_for_node
 
-app = FastAPI(title=APP_NAME)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    create_demo_node()
+    yield
+
+
+app = FastAPI(title=APP_NAME, lifespan=lifespan)
 app.add_middleware(
     SessionMiddleware,
     secret_key=SESSION_SECRET,
     session_cookie=SESSION_COOKIE,
+    same_site="lax",
+    https_only=HTTPS_ONLY,
 )
+
+
+_agent_report_hits: dict[str, list[float]] = {}
+AGENT_REPORT_MAX_BYTES = 16 * 1024
+AGENT_REPORT_RATE_LIMIT = 30
+AGENT_REPORT_RATE_WINDOW = 60.0
+
+
+def _agent_rate_allowed(node_id: str) -> bool:
+    import time
+    now = time.monotonic()
+    hits = [t for t in _agent_report_hits.get(node_id, []) if now - t < AGENT_REPORT_RATE_WINDOW]
+    if len(hits) >= AGENT_REPORT_RATE_LIMIT:
+        _agent_report_hits[node_id] = hits
+        return False
+    hits.append(now)
+    _agent_report_hits[node_id] = hits
+    return True
+
+
+@app.middleware("http")
+async def csrf_same_origin_guard(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path != AGENT_REPORT_PATH:
+        origin = request.headers.get("origin", "").strip()
+        referer = request.headers.get("referer", "").strip()
+        source = origin or referer
+        if source:
+            parsed_src = urlparse(source)
+            src_host = (parsed_src.netloc or "").lower()
+            allowed_hosts = {request.url.netloc.lower(), request.headers.get("host", "").lower()}
+            if PUBLIC_BASE_URL:
+                allowed_hosts.add(urlparse(PUBLIC_BASE_URL).netloc.lower())
+            if src_host and src_host not in allowed_hosts:
+                return JSONResponse({"ok": False, "error": "cross_origin_forbidden"}, status_code=403)
+    return await call_next(request)
 app.mount("/static", StaticFiles(directory=str(APP_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(APP_DIR / "templates"))
 _protocols  # ensure protocol handlers are registered
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
-    create_demo_node()
+@app.get("/healthz")
+async def healthz():
+    return JSONResponse({"ok": True, "status": "healthy"})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -99,35 +158,59 @@ async def login_submit(
     username: str = Form(...),
     password: str = Form(...),
 ):
+    client_ip = get_client_ip(request)
+    if login_rate_limiter.is_blocked(client_ip):
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {"request": request, "title": "登录", "error": "登录尝试过于频繁，请稍后再试"},
+            status_code=429,
+        )
     if not verify_login(username, password):
+        login_rate_limiter.record_failure(client_ip)
         return templates.TemplateResponse(
             request,
             "login.html",
             {"request": request, "title": "登录", "error": "用户名或密码错误"},
             status_code=401,
         )
+    login_rate_limiter.clear(client_ip)
     request.session["auth"] = True
     return RedirectResponse(url="/nodes", status_code=303)
 
 
 @app.post(AGENT_REPORT_PATH)
 async def agent_report_ingest(request: Request):
-    payload = await request.json()
+    raw_body = await request.body()
+    if len(raw_body) > AGENT_REPORT_MAX_BYTES:
+        return JSONResponse({"ok": False, "error": "payload_too_large"}, status_code=413)
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
     node_id = str(payload.get("node_id", "")).strip()
     agent_token = str(payload.get("agent_token", "")).strip()
     if not node_id or not agent_token:
         return JSONResponse({"ok": False, "error": "missing_node_id_or_token"}, status_code=400)
+    if not _agent_rate_allowed(node_id):
+        return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
     node = get_node(node_id)
     if not node:
         return JSONResponse({"ok": False, "error": "node_not_found"}, status_code=404)
-    if agent_token != (node["agent_token"] or ""):
+    if not secrets.compare_digest(agent_token, str(node["agent_token"] or "")):
         return JSONResponse({"ok": False, "error": "invalid_agent_token"}, status_code=403)
 
     overall_status = str(payload.get("overall_status", "online")).strip() or "online"
     report_time = str(payload.get("report_time", "")).strip() or datetime.now(timezone.utc).isoformat()
     ingest_agent_report(node_id, overall_status, json.dumps(payload, ensure_ascii=False), report_time=report_time)
     mark_node_deployed_from_report(node_id, payload)
+    if int(node.get("ddns_enabled") or 0) == 1 and str(node.get("ddns_domain") or "").strip():
+        candidate_ip = str(payload.get("public_ip") or "").strip() or get_client_ip(request)
+        if candidate_ip and is_public_ip(candidate_ip) and candidate_ip != str(node.get("ddns_last_ip") or ""):
+            await run_in_threadpool(_sync_node_ddns, node, candidate_ip)
     return JSONResponse({"ok": True})
 
 
@@ -594,6 +677,7 @@ def render_node_form(
             "front_nodes": front_nodes,
             "backend_nodes": backend_nodes,
             "import_groups": list_import_groups(),
+            "reality_targets": list_reality_targets(),
             "protocol_direct": PROTOCOL_DIRECT,
             "protocol_chain": PROTOCOL_CHAIN,
             "protocol_tunnel": PROTOCOL_TUNNEL,
@@ -625,6 +709,7 @@ def compute_badge(node) -> tuple[str, str]:
     mapping = {
         "online": ("online", "在线"),
         "deployed": ("online", "在线"),
+        "degraded": ("failed", "服务异常"),
         "offline": ("offline", "离线"),
         "failed": ("failed", "部署失败"),
         "deploy_failed": ("failed", "部署失败"),
@@ -632,6 +717,39 @@ def compute_badge(node) -> tuple[str, str]:
         "deploying": ("pending", "部署中"),
     }
     return mapping.get(status, ("pending", status))
+
+
+def summarize_node_telemetry(node) -> dict[str, object] | None:
+    raw = node["last_report_json"] if node else None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    parts: list[str] = []
+    if "singbox_running" in data:
+        parts.append(f"sing-box: {'运行中' if data.get('singbox_running') else '未运行'}")
+    if "port_listening" in data:
+        parts.append(f"端口: {'已监听' if data.get('port_listening') else '未监听'}")
+    if data.get("load_avg"):
+        parts.append(f"负载: {data['load_avg']}")
+    if data.get("mem_total_mb"):
+        parts.append(f"内存: {data.get('mem_used_mb', 0)}/{data['mem_total_mb']}MB")
+    if data.get("singbox_version"):
+        parts.append(f"v{data['singbox_version']}")
+    return {
+        "singbox_running": data.get("singbox_running"),
+        "port_listening": data.get("port_listening"),
+        "singbox_version": data.get("singbox_version") or "",
+        "load_avg": data.get("load_avg") or "",
+        "mem_used_mb": data.get("mem_used_mb"),
+        "mem_total_mb": data.get("mem_total_mb"),
+        "uptime_sec": data.get("uptime_sec"),
+        "summary": " · ".join(parts),
+    }
 
 
 def compute_effective_badge(node, node_by_id: dict[str, object] | None = None) -> tuple[str, str]:
@@ -714,7 +832,12 @@ def normalize_subscription_scope(scope: str | None) -> str:
 
 def subscription_filename(scope: str, kind: str) -> str:
     prefix = "nat" if scope == "all" else f"nat-{scope}"
-    suffix = "clash.yaml" if kind == "clash" else "subscription.txt"
+    if kind == "clash":
+        suffix = "clash.yaml"
+    elif kind == "singbox":
+        suffix = "singbox.json"
+    else:
+        suffix = "subscription.txt"
     return f"{prefix}-{suffix}"
 
 
@@ -729,6 +852,11 @@ def build_subscription_url(request: Request, scope: str = "all", client: str = "
 def build_clash_subscription_url(request: Request, scope: str = "all") -> str:
     token = get_or_create_subscription_token()
     return str(request.url_for("clash_subscription_feed", token=token).include_query_params(scope=normalize_subscription_scope(scope)))
+
+
+def build_singbox_subscription_url(request: Request, scope: str = "all") -> str:
+    token = get_or_create_subscription_token()
+    return str(request.url_for("singbox_subscription_feed", token=token).include_query_params(scope=normalize_subscription_scope(scope)))
 
 
 
@@ -853,28 +981,53 @@ def _vless_link_to_clash_proxy(link: str) -> dict[str, object] | None:
         return None
     query = urllib.parse.parse_qs(parsed.query)
     name = urllib.parse.unquote(parsed.fragment or parsed.hostname)
-    sni = _query_first(query, "sni") or _query_first(query, "peer")
+    security = (_query_first(query, "security") or "").lower()
+    network = (_query_first(query, "type", "tcp") or "tcp").lower()
+    sni = _query_first(query, "sni") or _query_first(query, "peer") or _query_first(query, "host")
     public_key = _query_first(query, "pbk")
     short_id = _query_first(query, "sid")
+    is_reality = security == "reality" or bool(public_key)
+    is_tls = is_reality or security == "tls"
     proxy: dict[str, object] = {
         "name": name,
         "type": "vless",
         "server": parsed.hostname,
         "port": parsed.port or 443,
         "uuid": urllib.parse.unquote(parsed.username),
-        "network": _query_first(query, "type", "tcp") or "tcp",
+        "network": network,
         "udp": True,
-        "tls": True,
-        "servername": sni,
-        "flow": _query_first(query, "flow", "xtls-rprx-vision") or "xtls-rprx-vision",
-        "client-fingerprint": _query_first(query, "fp", "chrome") or "chrome",
-        "reality-opts": {
+        "tls": is_tls,
+    }
+    if sni:
+        proxy["servername"] = sni
+    fp = _query_first(query, "fp") or ("chrome" if is_tls else "")
+    if fp:
+        proxy["client-fingerprint"] = fp
+    flow = _query_first(query, "flow")
+    if flow:
+        proxy["flow"] = flow
+    elif is_reality and network == "tcp":
+        proxy["flow"] = "xtls-rprx-vision"
+    if is_reality:
+        reality_opts: dict[str, object] = {
             "public-key": public_key,
             "short-id": short_id,
-        },
-    }
-    if _query_first(query, "spx"):
-        proxy["reality-opts"]["spider-x"] = _query_first(query, "spx")  # type: ignore[index]
+        }
+        if _query_first(query, "spx"):
+            reality_opts["spider-x"] = _query_first(query, "spx")
+        proxy["reality-opts"] = reality_opts
+    elif is_tls and _query_first(query, "insecure") in {"1", "true", "True"}:
+        proxy["skip-cert-verify"] = True
+    if network == "ws":
+        ws_opts: dict[str, object] = {"path": _query_first(query, "path", "/") or "/"}
+        ws_host = _query_first(query, "host") or sni
+        if ws_host:
+            ws_opts["headers"] = {"Host": ws_host}
+        proxy["ws-opts"] = ws_opts
+    elif network == "grpc":
+        service_name = _query_first(query, "serviceName") or _query_first(query, "path")
+        if service_name:
+            proxy["grpc-opts"] = {"grpc-service-name": service_name}
     return proxy
 
 
@@ -992,6 +1145,22 @@ def build_clash_subscription_payload(scope: str = "all") -> str:
     return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 
+def build_singbox_subscription_payload(scope: str = "all") -> str:
+    normalized_scope = normalize_subscription_scope(scope)
+    protocol_type = SUBSCRIPTION_SCOPES.get(normalized_scope)
+    nodes = list_subscribable_nodes(protocol_type)
+    if normalized_scope.startswith("import_group:"):
+        group_id = normalized_scope.split(":", 1)[1]
+        nodes = [node for node in nodes if group_id in (str(node["import_group_ids"] or "").split(",") or [str(node["import_group_id"] or "")])]
+    all_nodes = list_nodes()
+    node_by_id = {node["node_id"]: node for node in all_nodes}
+    links = []
+    for node in nodes:
+        link = display_vless_link_for_node(node, node_by_id).strip()
+        if link:
+            links.append(link)
+    return build_singbox_profile_json(links)
+
 
 @app.post("/import-groups")
 @login_required
@@ -1056,6 +1225,8 @@ async def nodes_page(request: Request):
             "backend_node_name": node["backend_node_name"],
             "badge_class": badge_class,
             "badge_text": badge_text,
+            "telemetry_summary": (summarize_node_telemetry(node) or {}).get("summary", ""),
+            "telemetry_mini": build_node_mini_telemetry(node),
             "last_vless_link": display_vless_link_for_node(node, node_by_id),
             "tags": tag_map.get(node["node_id"], []),
             "can_reinstall": node["protocol_type"] != PROTOCOL_IMPORT,
@@ -1072,15 +1243,16 @@ async def nodes_page(request: Request):
         group["subscription_urls"] = {
             "v2rayng": build_subscription_url(request, group["subscription_scope"], client="xray"),
             "singbox": build_subscription_url(request, group["subscription_scope"]),
+            "singbox_json": build_singbox_subscription_url(request, group["subscription_scope"]),
             "clash": build_clash_subscription_url(request, group["subscription_scope"]),
         }
         import_groups.append(group)
     ungrouped_import_nodes = [node for node in import_nodes if not node.get("import_group_ids")]
     subscription_urls = {
-        "all": {"v2rayng": build_subscription_url(request, client="xray"), "singbox": build_subscription_url(request), "clash": build_clash_subscription_url(request)},
-        "direct": {"v2rayng": build_subscription_url(request, "direct", client="xray"), "singbox": build_subscription_url(request, "direct"), "clash": build_clash_subscription_url(request, "direct")},
-        "chain": {"v2rayng": build_subscription_url(request, "chain", client="xray"), "singbox": build_subscription_url(request, "chain"), "clash": build_clash_subscription_url(request, "chain")},
-        "imported": {"v2rayng": build_subscription_url(request, "imported", client="xray"), "singbox": build_subscription_url(request, "imported"), "clash": build_clash_subscription_url(request, "imported")},
+        "all": {"v2rayng": build_subscription_url(request, client="xray"), "singbox": build_subscription_url(request), "singbox_json": build_singbox_subscription_url(request), "clash": build_clash_subscription_url(request)},
+        "direct": {"v2rayng": build_subscription_url(request, "direct", client="xray"), "singbox": build_subscription_url(request, "direct"), "singbox_json": build_singbox_subscription_url(request, "direct"), "clash": build_clash_subscription_url(request, "direct")},
+        "chain": {"v2rayng": build_subscription_url(request, "chain", client="xray"), "singbox": build_subscription_url(request, "chain"), "singbox_json": build_singbox_subscription_url(request, "chain"), "clash": build_clash_subscription_url(request, "chain")},
+        "imported": {"v2rayng": build_subscription_url(request, "imported", client="xray"), "singbox": build_subscription_url(request, "imported"), "singbox_json": build_singbox_subscription_url(request, "imported"), "clash": build_clash_subscription_url(request, "imported")},
     }
     response = templates.TemplateResponse(
         request,
@@ -1112,10 +1284,10 @@ async def rotate_subscription_token_action(request: Request):
     token_state = rotate_subscription_token()
     new_token = token_state["subscription_token"]
     subscription_urls = {
-        "all": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="all", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="all")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="all"))},
-        "direct": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="direct", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="direct")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="direct"))},
-        "chain": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="chain", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="chain")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="chain"))},
-        "imported": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="imported", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="imported")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="imported"))},
+        "all": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="all", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="all")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="all")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="all"))},
+        "direct": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="direct", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="direct")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="direct")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="direct"))},
+        "chain": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="chain", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="chain")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="chain")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="chain"))},
+        "imported": {"v2rayng": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="imported", client="xray")), "singbox": str(request.url_for("subscription_feed", token=new_token).include_query_params(scope="imported")), "singbox_json": str(request.url_for("singbox_subscription_feed", token=new_token).include_query_params(scope="imported")), "clash": str(request.url_for("clash_subscription_feed", token=new_token).include_query_params(scope="imported"))},
     }
     return JSONResponse({
         "ok": True,
@@ -1154,6 +1326,22 @@ async def clash_subscription_feed(token: str, scope: str = "all"):
         headers={
             "Cache-Control": "no-store",
             "Content-Disposition": f'inline; filename="{subscription_filename(scope, "clash")}"',
+        },
+    )
+
+
+@app.get("/sub/{token}/singbox", response_class=PlainTextResponse, name="singbox_subscription_feed")
+async def singbox_subscription_feed(token: str, scope: str = "all"):
+    if not validate_subscription_token(token):
+        return PlainTextResponse("forbidden", status_code=403)
+    scope = normalize_subscription_scope(scope)
+    payload = build_singbox_subscription_payload(scope)
+    return PlainTextResponse(
+        payload,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'inline; filename="{subscription_filename(scope, "singbox")}"',
         },
     )
 
@@ -1471,31 +1659,36 @@ def build_chain_link(chain_node: dict[str, object], front_node: dict[str, object
 
 
 def generate_chain_deployment(chain_node_id: str) -> tuple[str, str, str, dict[str, object]]:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        chain = conn.execute("SELECT * FROM nodes WHERE node_id = ?", (chain_node_id,)).fetchone()
-        if not chain:
-            raise ValueError("链式节点不存在")
-        if chain["protocol_type"] != PROTOCOL_CHAIN:
-            raise ValueError("不是链式节点")
-        front = conn.execute("SELECT * FROM nodes WHERE node_id = ?", (chain["front_node_id"],)).fetchone()
-        backend = conn.execute("SELECT * FROM nodes WHERE node_id = ?", (chain["backend_node_id"],)).fetchone()
-        if not front or not backend:
-            raise ValueError("前置节点或后端节点不存在")
-        if not front["last_vless_link"] or not front["generated_public_key"] or not front["generated_short_id"]:
-            raise ValueError("前置节点还没有成功部署链接，不能生成链式入口")
-        if not backend["last_vless_link"] or not backend["generated_uuid"]:
-            raise ValueError("后端节点还没有成功部署链接，不能生成链式节点")
-        if backend["protocol_type"] == PROTOCOL_DIRECT and (not backend["generated_public_key"] or not backend["generated_short_id"]):
-            raise ValueError("Reality 后端节点还没有完整 Reality 参数，不能生成链式节点")
-        if backend["protocol_type"] == PROTOCOL_TUNNEL:
-            raise ValueError("tunnel 节点仅作为单节点使用，不支持作为链式落地端")
-        if backend["protocol_type"] != PROTOCOL_DIRECT:
-            raise ValueError("后端节点协议不支持链式落地，仅支持 VLESS + Reality")
+    from .crypto import encrypt_secret
 
-        chain_uuid = chain["generated_uuid"] or str(uuid.uuid4())
-        link = build_chain_link(dict(chain), dict(front), dict(backend), chain_uuid)
-        ts = datetime.now(timezone.utc).isoformat()
+    chain = get_node(chain_node_id)
+    if not chain:
+        raise ValueError("链式节点不存在")
+    if chain["protocol_type"] != PROTOCOL_CHAIN:
+        raise ValueError("不是链式节点")
+    front = get_node(str(chain["front_node_id"] or "")) if chain.get("front_node_id") else None
+    backend = get_node(str(chain["backend_node_id"] or "")) if chain.get("backend_node_id") else None
+    if not front or not backend:
+        raise ValueError("前置节点或后端节点不存在")
+    if not front["last_vless_link"] or not front["generated_public_key"] or not front["generated_short_id"]:
+        raise ValueError("前置节点还没有成功部署链接，不能生成链式入口")
+    if backend["protocol_type"] == PROTOCOL_TUNNEL:
+        raise ValueError("tunnel 节点仅作为单节点使用，不支持作为链式落地端")
+    if backend["protocol_type"] not in {PROTOCOL_DIRECT, PROTOCOL_IMPORT}:
+        raise ValueError("后端节点协议不支持链式落地，仅支持直连或仅导入 VLESS + Reality")
+    if not backend["last_vless_link"]:
+        raise ValueError("后端节点还没有可用 VLESS 链接，不能生成链式节点")
+    if backend["protocol_type"] == PROTOCOL_DIRECT:
+        if not backend["generated_uuid"] or not backend["generated_public_key"] or not backend["generated_short_id"]:
+            raise ValueError("Reality 后端节点还没有完整 Reality 参数，不能生成链式节点")
+
+    chain_uuid = chain["generated_uuid"] or str(uuid.uuid4())
+    link = build_chain_link(dict(chain), dict(front), dict(backend), chain_uuid)
+    chain_tag = f"chain-{chain_node_id}"
+    apply_log = apply_front_chain_config(dict(front), dict(backend), chain_tag=chain_tag, chain_uuid=chain_uuid)
+
+    ts = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(DB_PATH, timeout=15) as conn:
         conn.execute(
             """
             UPDATE nodes
@@ -1509,7 +1702,7 @@ def generate_chain_deployment(chain_node_id: str) -> tuple[str, str, str, dict[s
                 front["ip"],
                 front["ssh_port"],
                 front["ssh_user"],
-                front["ssh_password"],
+                encrypt_secret(str(front["ssh_password"] or "")),
                 front["public_port"],
                 front["listen_port"],
                 chain_uuid,
@@ -1522,22 +1715,20 @@ def generate_chain_deployment(chain_node_id: str) -> tuple[str, str, str, dict[s
                 chain_node_id,
             ),
         )
-        chain_tag = f"chain-{chain_node_id}"
-        apply_log = apply_front_chain_config(dict(front), dict(backend), chain_tag=chain_tag, chain_uuid=chain_uuid)
-        backend_target = f"{backend['ip']}:{backend['public_port']}"
-        backend_protocol = "reality"
-        summary = f"链式节点已真实下发：前置 {front['name']} 入口 {front['ip']}:{front['public_port']}，按链式用户路由到后端 {backend['name']}（{backend_protocol} {backend_target}）。"
-        raw = "\n".join(
-            [
-                "[stage] chain-route-apply",
-                f"front_node={front['name']} {front['ip']}:{front['public_port']}",
-                f"backend_node={backend['name']} {backend_protocol} {backend_target}",
-                f"chain_tag={chain_tag}",
-                f"chain_uuid={chain_uuid}",
-                apply_log,
-            ]
-        )
-        return summary, raw, link, {"chain_uuid": chain_uuid, "chain_tag": chain_tag}
+    backend_target = f"{backend['ip']}:{backend['public_port']}"
+    backend_protocol = "imported-reality" if backend["protocol_type"] == PROTOCOL_IMPORT else "reality"
+    summary = f"链式节点已真实下发：前置 {front['name']} 入口 {front['ip']}:{front['public_port']}，按链式用户路由到后端 {backend['name']}（{backend_protocol} {backend_target}）。"
+    raw = "\n".join(
+        [
+            "[stage] chain-route-apply",
+            f"front_node={front['name']} {front['ip']}:{front['public_port']}",
+            f"backend_node={backend['name']} {backend_protocol} {backend_target}",
+            f"chain_tag={chain_tag}",
+            f"chain_uuid={chain_uuid}",
+            apply_log,
+        ]
+    )
+    return summary, raw, link, {"chain_uuid": chain_uuid, "chain_tag": chain_tag}
 
 
 def mark_chain_deployment_success(deploy_id: str, summary: str, raw: str, link: str) -> None:
@@ -1611,6 +1802,8 @@ async def node_detail_page(request: Request, node_id: str):
             "badge_class": badge_class,
             "badge_text": badge_text,
             "report": report,
+            "telemetry": summarize_node_telemetry(node),
+            "sparklines": build_telemetry_sparklines(node_id),
             "latest_deploy_id": latest_deploy_id,
             "is_chain": bool(node["protocol_type"] == PROTOCOL_CHAIN),
             "is_tunnel": bool(node["protocol_type"] == PROTOCOL_TUNNEL),
@@ -1679,13 +1872,15 @@ async def node_edit_submit(
             status_code=404,
         )
 
+    effective_ssh_password = ssh_password if str(ssh_password or "").strip() else str(node["ssh_password"] or "")
+    effective_cf_token = cf_tunnel_token if str(cf_tunnel_token or "").strip() else str(node["cf_tunnel_token"] or "")
     payload, errors = clean_node_form(
         {
             "name": name,
             "ip": ip,
             "ssh_port": ssh_port,
             "ssh_user": ssh_user,
-            "ssh_password": ssh_password,
+            "ssh_password": effective_ssh_password,
             "public_port": public_port,
             "listen_port": listen_port,
             "protocol_type": protocol_type,
@@ -1693,7 +1888,7 @@ async def node_edit_submit(
             "hy2_up_mbps": hy2_up_mbps,
             "hy2_down_mbps": hy2_down_mbps,
             "cf_host": cf_host,
-            "cf_tunnel_token": cf_tunnel_token,
+            "cf_tunnel_token": effective_cf_token,
             "ws_port": ws_port,
             "ws_path": ws_path,
             "front_node_id": front_node_id,
@@ -1769,7 +1964,7 @@ async def node_rename_submit(request: Request, node_id: str, name: str = Form(..
     new_name = name.strip()
     if get_node(node_id) and new_name:
         rename_node_record(node_id, new_name[:80])
-    return RedirectResponse(url=return_to or "/nodes", status_code=303)
+    return RedirectResponse(url=sanitize_return_to(return_to), status_code=303)
 
 
 @app.post("/nodes/{node_id}/tags")
@@ -1777,7 +1972,7 @@ async def node_rename_submit(request: Request, node_id: str, name: str = Form(..
 async def node_tags_submit(request: Request, node_id: str, tag_ids: list[str] = Form([]), return_to: str = Form("/nodes")):
     if get_node(node_id):
         set_node_tags(node_id, tag_ids)
-    return RedirectResponse(url=return_to or "/nodes", status_code=303)
+    return RedirectResponse(url=sanitize_return_to(return_to), status_code=303)
 
 
 @app.post("/nodes/{node_id}/reinstall")
@@ -1795,9 +1990,9 @@ async def node_reinstall_submit(request: Request, node_id: str):
     deploy_id = create_deployment_record(node_id=node_id, action_type="chain_generate" if node["protocol_type"] == PROTOCOL_CHAIN else "reinstall")
     if node["protocol_type"] == PROTOCOL_CHAIN:
         try:
-            summary, raw, link, _meta = generate_chain_deployment(node_id)
+            summary, raw, link, _meta = await run_in_threadpool(generate_chain_deployment, node_id)
             mark_chain_deployment_success(deploy_id, summary, raw, link)
-        except ValueError as exc:
+        except Exception as exc:
             mark_chain_deployment_failed(deploy_id, str(exc))
         return RedirectResponse(url=f"/deployments/{deploy_id}", status_code=303)
 
@@ -1826,6 +2021,7 @@ async def deployment_detail_page(request: Request, deploy_id: str):
             "title": f"部署任务 · {deploy_id}",
             "deployment": deployment,
             "node": node,
+            "deploy_steps": build_deploy_steps(deployment["raw_log"], deployment["result"], deployment["failure_stage"]),
             "auto_refresh": deployment["result"] in {"pending", "running"} or is_deploy_running(deploy_id),
         },
     )
@@ -1855,9 +2051,295 @@ async def deployment_status_api(request: Request, deploy_id: str):
 
 @app.post("/nodes/{node_id}/delete")
 @login_required
-async def node_delete_submit(request: Request, node_id: str, return_to: str = Query("/nodes")):
+async def node_delete_submit(
+    request: Request,
+    node_id: str,
+    return_to: str = Query("/nodes"),
+    cleanup_remote: str = Query("0"),
+):
+    safe_return = sanitize_return_to(return_to)
     node = get_node(node_id)
     if not node:
-        return RedirectResponse(url=return_to or "/nodes", status_code=303)
+        return RedirectResponse(url=safe_return, status_code=303)
+    if cleanup_remote == "1" and node["protocol_type"] == PROTOCOL_CHAIN and node.get("front_node_id"):
+        front = get_node(str(node["front_node_id"]))
+        if front:
+            try:
+                await run_in_threadpool(remove_front_chain_config, dict(front), chain_tag=f"chain-{node_id}")
+            except Exception:
+                pass
     delete_node_record(node_id)
-    return RedirectResponse(url=return_to or "/nodes", status_code=303)
+    return RedirectResponse(url=safe_return, status_code=303)
+
+
+def _svg_polyline_points(values: list[float], *, width: int = 240, height: int = 44, max_val: float | None = None, auto_scale: bool = False) -> str:
+    if len(values) < 2:
+        return ""
+    if auto_scale:
+        vmin, vmax = min(values), max(values)
+        if abs(vmax - vmin) < 0.001:
+            lo, hi = vmin - 1.0, vmax + 1.0
+        else:
+            pad = (vmax - vmin) * 0.12
+            lo, hi = vmin - pad, vmax + pad
+    else:
+        lo = 0.0
+        hi = max_val if (max_val is not None and max_val > 0) else max(max(values), 0.1)
+    span = max(hi - lo, 0.001)
+    step = width / (len(values) - 1)
+    pts = []
+    for idx, val in enumerate(values):
+        x = round(idx * step, 1)
+        clamped = max(lo, min(hi, float(val)))
+        y = round(height - 4 - ((clamped - lo) / span) * (height - 8), 1)
+        pts.append(f"{x},{y}")
+    return " ".join(pts)
+
+
+def build_telemetry_sparklines(node_id: str) -> dict[str, object] | None:
+    rows = list_recent_agent_reports(node_id, limit=30)
+    mem_pcts: list[float] = []
+    loads: list[float] = []
+    for row in rows:
+        try:
+            payload = json.loads(row.get("payload_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        total_mb = payload.get("mem_total_mb")
+        used_mb = payload.get("mem_used_mb")
+        if total_mb and float(total_mb) > 0 and used_mb is not None:
+            mem_pcts.append(round((float(used_mb) / float(total_mb)) * 100.0, 1))
+        load_raw = str(payload.get("load_avg") or "").strip()
+        if load_raw:
+            first = load_raw.split(",")[0].split()[0]
+            try:
+                loads.append(round(float(first), 2))
+            except ValueError:
+                pass
+    if len(mem_pcts) < 2 and len(loads) < 2:
+        return None
+    return {
+        "mem_points": _svg_polyline_points(mem_pcts, max_val=100.0) if len(mem_pcts) >= 2 else "",
+        "mem_latest": mem_pcts[-1] if mem_pcts else None,
+        "mem_max": max(mem_pcts) if mem_pcts else None,
+        "mem_count": len(mem_pcts),
+        "load_points": _svg_polyline_points(loads, auto_scale=True) if len(loads) >= 2 else "",
+        "load_latest": loads[-1] if loads else None,
+        "load_max": max(loads) if loads else None,
+        "load_count": len(loads),
+    }
+
+
+def build_deploy_steps(raw_log: str | None, result: str | None, failure_stage: str | None) -> list[dict[str, str]]:
+    text = str(raw_log or "")
+    stages = [
+        ("ssh_probe", "SSH 连通", ("ssh_probe",)),
+        ("system_probe", "环境探测", ("system_probe",)),
+        ("install", "安装配置", ("install_singbox", "write_config", "remote_install", "deploy_script")),
+        ("verify", "端口校验", ("listen_check", "verify", "cert")),
+        ("agent", "Agent 注册", ("install_agent", "agent")),
+        ("done", "完成", ("done", "finished", "deploy finished")),
+    ]
+    res = str(result or "").lower()
+    fail_stage = str(failure_stage or "").lower()
+    matched_idx = -1
+    for i, (_key, _label, tokens) in enumerate(stages):
+        if any(f"[stage] {t}" in text.lower() or t in text.lower() for t in tokens):
+            matched_idx = i
+    if res == "success":
+        return [{"key": k, "label": lbl, "state": "done"} for k, lbl, _ in stages]
+    items: list[dict[str, str]] = []
+    failed_marked = False
+    for i, (key, label, tokens) in enumerate(stages):
+        state = "pending"
+        if res == "failed":
+            if fail_stage and any(t in fail_stage for t in tokens):
+                state = "failed"
+                failed_marked = True
+            elif i < matched_idx and not failed_marked:
+                state = "done"
+            elif i == matched_idx and not failed_marked:
+                state = "failed"
+                failed_marked = True
+        else:
+            if i < matched_idx:
+                state = "done"
+            elif i == matched_idx:
+                state = "running"
+        items.append({"key": key, "label": label, "state": state})
+    return items
+
+
+@app.post("/nodes/{node_id}/rotate-agent-token")
+@login_required
+async def rotate_node_agent_token_action(request: Request, node_id: str):
+    node = get_node(node_id)
+    if not node:
+        return RedirectResponse(url="/nodes", status_code=303)
+    rotate_node_agent_token(node_id)
+    return RedirectResponse(url=f"/nodes/{node_id}", status_code=303)
+
+
+@app.get("/reality-targets", response_class=HTMLResponse)
+@login_required
+async def reality_targets_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "reality-targets.html",
+        {
+            "request": request,
+            "title": "Reality 域名池",
+            "targets": list_reality_targets(),
+            "error": request.query_params.get("error", ""),
+        },
+    )
+
+
+@app.post("/reality-targets")
+@login_required
+async def create_reality_target_action(
+    request: Request,
+    domain: str = Form(""),
+    note: str = Form(""),
+    is_default: str = Form(""),
+):
+    clean = normalize_target_domain(domain)
+    if not clean or not is_valid_public_domain(clean):
+        return RedirectResponse(url="/reality-targets?error=请输入合法域名（不含协议与端口）", status_code=303)
+    try:
+        create_reality_target(clean, note, is_default=is_default in {"1", "true", "on"})
+    except Exception:
+        return RedirectResponse(url="/reality-targets?error=域名已存在或保存失败", status_code=303)
+    return RedirectResponse(url="/reality-targets", status_code=303)
+
+
+@app.post("/reality-targets/{target_id}/delete")
+@login_required
+async def delete_reality_target_action(request: Request, target_id: str):
+    delete_reality_target(target_id)
+    return RedirectResponse(url="/reality-targets", status_code=303)
+
+
+@app.post("/api/reality-targets/probe")
+@login_required
+async def reality_target_probe_api(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+    domain = str(body.get("domain", "")).strip()
+    result = await run_in_threadpool(probe_reality_target, domain)
+    save_reality_probe_result(result.get("domain") or domain, result)
+    return JSONResponse(result)
+
+
+def _sync_node_ddns(node: dict, candidate_ip: str) -> dict[str, object]:
+    provider = str(node.get("ddns_provider") or "cloudflare").strip().lower()
+    domain = str(node.get("ddns_domain") or "").strip()
+    token = str(node.get("ddns_api_token") or "").strip()
+    if provider == "webhook":
+        res = trigger_webhook_ddns(webhook_url=token, domain=domain, ip_address=candidate_ip)
+    else:
+        res = update_cloudflare_dns_record(
+            api_token=token,
+            zone_id=str(node.get("ddns_zone_id") or "").strip(),
+            record_name=domain,
+            ip_address=candidate_ip,
+            record_id=str(node.get("ddns_record_id") or "").strip(),
+        )
+    if res.get("ok"):
+        update_node_ddns_state(
+            str(node["node_id"]),
+            last_ip=candidate_ip,
+            record_id=str(res.get("record_id") or ""),
+        )
+    return res
+
+
+def build_node_mini_telemetry(node) -> dict[str, object] | None:
+    if node["protocol_type"] == PROTOCOL_IMPORT:
+        return None
+    raw = node["last_report_json"]
+    mem_pct = None
+    load_val = None
+    if raw:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            data = {}
+        if isinstance(data, dict):
+            total_mb = data.get("mem_total_mb")
+            used_mb = data.get("mem_used_mb")
+            if total_mb and float(total_mb) > 0 and used_mb is not None:
+                mem_pct = max(0, min(100, int(round((float(used_mb) / float(total_mb)) * 100.0))))
+            load_raw = str(data.get("load_avg") or "").strip()
+            if load_raw:
+                try:
+                    load_val = round(float(load_raw.split(",")[0].split()[0]), 2)
+                except ValueError:
+                    load_val = None
+    rows = list_recent_agent_reports(node["node_id"], limit=20)
+    load_series: list[float] = []
+    for row in rows:
+        try:
+            d = json.loads(row.get("payload_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("load_avg"):
+            try:
+                load_series.append(round(float(str(d["load_avg"]).split(",")[0].split()[0]), 2))
+            except (TypeError, ValueError):
+                pass
+    if mem_pct is None and load_val is None and not load_series:
+        return None
+    return {
+        "mem_pct": mem_pct,
+        "load_val": load_val,
+        "spark_points": _svg_polyline_points(load_series, width=52, height=18, auto_scale=True) if len(load_series) >= 2 else "",
+    }
+
+
+@app.post("/reality-targets/{target_id}/set-default")
+@login_required
+async def set_default_reality_target_action(request: Request, target_id: str):
+    set_default_reality_target(target_id)
+    return RedirectResponse(url="/reality-targets", status_code=303)
+
+
+@app.post("/api/reality-targets/probe-all")
+@login_required
+async def reality_target_probe_all_api(request: Request):
+    targets = list_reality_targets()
+    results = []
+    for t in targets:
+        res = await run_in_threadpool(probe_reality_target, t["domain"])
+        save_reality_probe_result(t["domain"], res)
+        results.append(res)
+    return JSONResponse({"ok": True, "results": results})
+
+
+@app.post("/nodes/{node_id}/ddns")
+@login_required
+async def update_node_ddns_action(
+    request: Request,
+    node_id: str,
+    ddns_enabled: str = Form(""),
+    ddns_provider: str = Form("cloudflare"),
+    ddns_domain: str = Form(""),
+    ddns_zone_id: str = Form(""),
+    ddns_api_token: str = Form(""),
+):
+    node = get_node(node_id)
+    if not node:
+        return RedirectResponse(url="/nodes", status_code=303)
+    update_node_ddns_config(
+        node_id,
+        ddns_enabled=ddns_enabled in {"1", "true", "on"},
+        ddns_provider=ddns_provider if ddns_provider in {"cloudflare", "webhook"} else "cloudflare",
+        ddns_domain=ddns_domain,
+        ddns_zone_id=ddns_zone_id,
+        ddns_api_token=ddns_api_token if ddns_api_token.strip() else None,
+    )
+    return RedirectResponse(url=f"/nodes/{node_id}", status_code=303)

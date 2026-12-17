@@ -3,6 +3,7 @@
 {% macro subscription_buttons(urls, label='', scope='all') -%}
   <button class="icon-btn sub-brand-icon" type="button" title="复制{{ label }} v2rayNG 订阅 URL" aria-label="复制{{ label }} v2rayNG 订阅 URL" data-sub-url data-sub-scope="{{ scope }}" data-sub-kind="v2rayng" onclick='copyText({{ urls.v2rayng | tojson }}, this)'><span class="sr-only">复制{{ label }} v2rayNG 订阅 URL</span><img src="/static/icons/v2rayn.png" alt="" aria-hidden="true"></button>
   <button class="icon-btn sub-brand-icon sub-text-icon" type="button" title="复制{{ label }} sing-box / NekoBox 订阅 URL" aria-label="复制{{ label }} sing-box / NekoBox 订阅 URL" data-sub-url data-sub-scope="{{ scope }}" data-sub-kind="singbox" onclick='copyText({{ urls.singbox | tojson }}, this)'><span aria-hidden="true">SB</span><span class="sr-only">复制{{ label }} sing-box / NekoBox 订阅 URL</span></button>
+  <button class="icon-btn sub-brand-icon sub-text-icon" type="button" title="复制{{ label }} sing-box JSON 订阅 URL" aria-label="复制{{ label }} sing-box JSON 订阅 URL" data-sub-url data-sub-scope="{{ scope }}" data-sub-kind="singbox_json" onclick='copyText({{ urls.singbox_json | tojson }}, this)'><span aria-hidden="true">JSON</span><span class="sr-only">复制{{ label }} sing-box JSON 订阅 URL</span></button>
   <button class="icon-btn sub-brand-icon" type="button" title="复制{{ label }} Clash 订阅 URL" aria-label="复制{{ label }} Clash 订阅 URL" data-sub-url data-sub-scope="{{ scope }}" data-sub-kind="clash" onclick='copyText({{ urls.clash | tojson }}, this)'><span class="sr-only">复制{{ label }} Clash 订阅 URL</span><img src="/static/icons/clash.png" alt="" aria-hidden="true"></button>
 {%- endmacro %}
 
@@ -18,7 +19,8 @@
           <th><button class="sort-header" type="button" data-sort-key="protocol">协议<span class="sort-arrow"></span></button></th>
           <th><button class="sort-header" type="button" data-sort-key="status">状态<span class="sort-arrow"></span></button></th>
           <th><button class="sort-header" type="button" data-sort-key="tags">标签<span class="sort-arrow"></span></button></th>
-          <th>操作</th>
+          <th>负载 / 内存</th>
+          <th style="text-align:right;">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -26,22 +28,28 @@
         {% set entry_text = node.masked_entry_text %}
         {% set tags_text = node.tags | map(attribute='name') | join(' ') %}
         {% set node_return_to = '/nodes#imported' if node.protocol_type == 'imported_vless' else ('/nodes#chain' if node.is_chain else '/nodes#direct') %}
-        <tr data-sort-name="{{ node.name }}" data-sort-entry="{{ entry_text }}" data-sort-region="{{ node.region_badge or node.region_code or node.region_label or '' }}" data-sort-protocol="{{ node.protocol_label }}" data-sort-status="{{ node.badge_text }}" data-sort-tags="{{ tags_text }}">
+        <tr data-filter-row data-filter-text="{{ (node.name ~ ' ' ~ entry_text ~ ' ' ~ node.protocol_label ~ ' ' ~ node.badge_text ~ ' ' ~ (node.region_label or '') ~ ' ' ~ tags_text) | lower }}" data-sort-name="{{ node.name }}" data-sort-entry="{{ entry_text }}" data-sort-region="{{ node.region_badge or node.region_code or node.region_label or '' }}" data-sort-protocol="{{ node.protocol_label }}" data-sort-status="{{ node.badge_text }}" data-sort-tags="{{ tags_text }}">
           <td>
             <div class="node-name-cell">
               <form method="post" action="/nodes/{{ node.node_id }}/rename" class="name-inline-form" data-original-name="{{ node.name }}">
                 <input type="hidden" name="return_to" value="{{ node_return_to }}">
-                <span class="node-name-text">{{ node.name }}</span>
+                <a class="node-name-text" href="/nodes/{{ node.node_id }}">{{ node.name }}</a>
                 <input class="node-name-input" type="text" name="name" value="{{ node.name }}" maxlength="80" required aria-label="节点名">
-                <button class="name-edit-trigger" type="button" title="编辑节点名" aria-label="编辑节点名">✎</button>
-                <button class="name-save-trigger" type="submit" title="保存节点名" aria-label="保存节点名">✔</button>
+                <button class="name-edit-trigger" type="button" title="编辑节点名" aria-label="编辑节点名">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                </button>
+                <button class="name-save-trigger" type="submit" title="保存节点名" aria-label="保存节点名">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>
+                </button>
               </form>
               {% if node.get('is_chain') %}
-              <span class="node-kind-icon" title="链式节点" aria-label="链式节点">⛓</span>
+              <span class="node-kind-icon" title="链式节点" aria-label="链式节点">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              </span>
               {% endif %}
             </div>
           </td>
-          <td>
+          <td class="mono tabular">
             {% if node.get('is_chain') %}
             {{ node.front_node_name or node.front_node_id }} → {{ node.backend_node_name or node.backend_node_id }}
             {% else %}
@@ -58,7 +66,7 @@
             </span>
           </td>
           <td><span class="badge proto">{{ node.protocol_label }}</span></td>
-          <td><span class="badge {{ node.badge_class }}">{{ node.badge_text }}</span></td>
+          <td><span class="badge {{ node.badge_class }}"{% if node.telemetry_summary %} title="{{ node.telemetry_summary }}"{% endif %}>{{ node.badge_text }}</span></td>
           <td>
             <div class="tag-stack">
               <div class="node-tags">
@@ -69,7 +77,7 @@
                 {% endfor %}
               </div>
               <details class="tag-picker">
-                <summary title="选择标签" aria-label="选择标签">＋</summary>
+                <summary title="选择标签" aria-label="选择标签">+</summary>
                 <form method="post" action="/nodes/{{ node.node_id }}/tags">
                   <input type="hidden" name="return_to" value="{{ node_return_to }}">
                   {% set selected_tag_ids = node.tags | map(attribute='tag_id') | list %}
@@ -79,24 +87,57 @@
                       <span class="tag-chip" style="--tag-color: {{ tag.color }}">{{ tag.name }}</span>
                     </label>
                   {% else %}
-                    <span class="muted-small">先添加标签</span>
+                    <span class="muted-small">请先在上方添加标签</span>
                   {% endfor %}
-                  <button class="small-btn tag-save-btn" type="submit" title="保存标签" aria-label="保存标签">💾</button>
+                  <button class="small-btn btn-primary" type="submit">保存</button>
                 </form>
               </details>
             </div>
           </td>
           <td>
+            {% if node.telemetry_mini %}
+            <div class="mini-telemetry" title="{{ node.telemetry_summary or '' }}">
+              {% if node.telemetry_mini.mem_pct is not none %}
+              {% set pct = node.telemetry_mini.mem_pct %}
+              {% set stroke_col = 'var(--danger)' if pct >= 85 else ('var(--warning)' if pct >= 65 else 'var(--accent)') %}
+              <svg class="mini-donut" width="20" height="20" viewBox="0 0 36 36" aria-label="内存占用 {{ pct }}%">
+                <circle cx="18" cy="18" r="14" fill="none" stroke="var(--border-strong)" stroke-width="4"/>
+                <circle cx="18" cy="18" r="14" fill="none" stroke="{{ stroke_col }}" stroke-width="4" stroke-dasharray="{{ (pct * 0.8796)|round(1) }} 88" stroke-linecap="round" transform="rotate(-90 18 18)"/>
+              </svg>
+              {% endif %}
+              {% if node.telemetry_mini.spark_points %}
+              <svg class="mini-spark" width="52" height="18" viewBox="0 0 52 18" preserveAspectRatio="none" aria-label="负载趋势">
+                <polyline fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" points="{{ node.telemetry_mini.spark_points }}"/>
+              </svg>
+              {% endif %}
+              <div class="mini-meta">
+                {% if node.telemetry_mini.mem_pct is not none %}<span>{{ node.telemetry_mini.mem_pct }}%</span>{% endif %}
+                {% if node.telemetry_mini.load_val is not none %}<span class="muted-small">· {{ node.telemetry_mini.load_val }}</span>{% endif %}
+              </div>
+            </div>
+            {% else %}
+            <span class="muted-small">—</span>
+            {% endif %}
+          </td>
+          <td style="text-align:right;">
             <div class="inline-actions">
-              <button class="icon-btn" type="button" title="复制链接" aria-label="复制链接" onclick='copyText({{ node.last_vless_link | tojson }}, this)' {% if not node.last_vless_link %}disabled{% endif %}>⧉</button>
-              <a class="icon-btn link-plain" href="/nodes/{{ node.node_id }}" title="查看详情" aria-label="查看详情">⌕</a>
+              <button class="icon-btn" type="button" title="复制链接" aria-label="复制链接" onclick='copyText({{ node.last_vless_link | tojson }}, this)' {% if not node.last_vless_link %}disabled{% endif %}>
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+              <a class="icon-btn link-plain" href="/nodes/{{ node.node_id }}" title="查看详情" aria-label="查看详情">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </a>
               {% if node.can_reinstall %}
               <form method="post" action="/nodes/{{ node.node_id }}/reinstall">
-                <button class="icon-btn" type="submit" title="重装" aria-label="重装">↻</button>
+                <button class="icon-btn" type="submit" title="重装" aria-label="重装">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
               </form>
               {% endif %}
-              <form method="post" action="/nodes/{{ node.node_id }}/delete?return_to={{ node_return_to | urlencode }}" onsubmit="return confirm('确认删除该节点记录？此操作不会卸载远端服务。');">
-                <button class="icon-btn danger-btn" type="submit" title="删除" aria-label="删除">×</button>
+              <form method="post" action="/nodes/{{ node.node_id }}/delete?return_to={{ node_return_to | urlencode }}{% if node.is_chain %}&cleanup_remote=1{% endif %}" onsubmit="return confirm('{% if node.is_chain %}确认删除该链式节点，并尝试同步清理前置机上的链式用户与路由规则？{% else %}确认删除该节点记录？此操作不会卸载远端服务。{% endif %}');">
+                <button class="icon-btn danger-btn" type="submit" title="删除" aria-label="删除">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+                </button>
               </form>
             </div>
           </td>
@@ -117,22 +158,52 @@
 <span class="sr-only">复制导入节点 v2rayNG 订阅 URL</span>
 <script type="application/json" id="subscriptionUrlsJson">{{ subscription_urls | tojson }}</script>
 <div class="top-sub-actions" aria-label="当前分类订阅">
+  <span class="sub-bar-label">订阅</span>
   <button class="icon-btn sub-brand-icon" type="button" title="复制当前分类 v2rayNG 订阅 URL" aria-label="复制当前分类 v2rayNG 订阅 URL" data-current-sub data-sub-kind="v2rayng"><span class="sr-only">复制直连 v2rayNG 订阅 URL</span><img src="/static/icons/v2rayn.png" alt="" aria-hidden="true"></button>
   <button class="icon-btn sub-brand-icon sub-text-icon" type="button" title="复制当前分类 sing-box / NekoBox 订阅 URL" aria-label="复制当前分类 sing-box / NekoBox 订阅 URL" data-current-sub data-sub-kind="singbox"><span aria-hidden="true">SB</span><span class="sr-only">复制直连 sing-box / NekoBox 订阅 URL</span></button>
+  <button class="icon-btn sub-brand-icon sub-text-icon" type="button" title="复制当前分类 sing-box JSON 订阅 URL" aria-label="复制当前分类 sing-box JSON 订阅 URL" data-current-sub data-sub-kind="singbox_json"><span aria-hidden="true">JSON</span><span class="sr-only">复制直连 sing-box JSON 订阅 URL</span></button>
   <button class="icon-btn sub-brand-icon" type="button" title="复制当前分类 Clash 订阅 URL" aria-label="复制当前分类 Clash 订阅 URL" data-current-sub data-sub-kind="clash"><span class="sr-only">复制直连 Clash 订阅 URL</span><img src="/static/icons/clash.png" alt="" aria-hidden="true"></button>
-  <button class="icon-btn rotate-token-icon" type="button" id="rotateSubscriptionToken" title="轮换订阅 token" aria-label="轮换订阅 token">⟳</button>
+  <button class="icon-btn rotate-token-icon" type="button" id="rotateSubscriptionToken" title="轮换订阅 token" aria-label="轮换订阅 token">
+    <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>
+  </button>
 </div>
 {% endblock %}
 
 {% block content %}
-<section class="panel">
-  <div class="panel-head node-list-head">
-    <div>
-      <div class="panel-title">节点列表</div>
-      <div class="panel-subtitle">直连和链式分组管理；订阅按分类独立复制。</div>
-    </div>
-  </div>
+{% set ns = namespace(online=0, issue=0) %}
+{% for n in direct_nodes %}
+  {% if n.badge_class == 'online' %}{% set ns.online = ns.online + 1 %}
+  {% elif n.badge_class in ['failed', 'offline'] %}{% set ns.issue = ns.issue + 1 %}{% endif %}
+{% endfor %}
+{% for n in chain_nodes %}
+  {% if n.badge_class == 'online' %}{% set ns.online = ns.online + 1 %}
+  {% elif n.badge_class in ['failed', 'offline'] %}{% set ns.issue = ns.issue + 1 %}{% endif %}
+{% endfor %}
 
+<section class="kpi-strip" aria-label="节点概览">
+  <div class="kpi-item">
+    <span class="kpi-label">直连节点</span>
+    <span class="kpi-value">{{ direct_nodes|length }}</span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">在线</span>
+    <span class="kpi-value is-success">{{ ns.online }}</span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">异常 / 离线</span>
+    <span class="kpi-value{% if ns.issue > 0 %} is-danger{% endif %}">{{ ns.issue }}</span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">链式节点</span>
+    <span class="kpi-value is-accent">{{ chain_nodes|length }}</span>
+  </div>
+  <div class="kpi-item">
+    <span class="kpi-label">导入节点</span>
+    <span class="kpi-value">{{ import_nodes|length }}</span>
+  </div>
+</section>
+
+<section class="panel">
   <div class="node-toolbar" aria-label="节点管理工具区">
     <div class="toolbar-main-row">
       <div class="node-tabs" role="tablist" aria-label="节点分类">
@@ -140,18 +211,28 @@
         <button class="node-tab" type="button" data-tab-target="chain" role="tab" aria-selected="false">链式 <span>{{ chain_nodes|length }}</span></button>
         <button class="node-tab" type="button" data-tab-target="imported" role="tab" aria-selected="false">导入节点 <span>{{ import_nodes|length }}</span></button>
       </div>
-      <div class="toolbar-create-actions">
-        <a class="link-btn" href="/nodes/new">新建节点</a>
-        <a class="link-btn" href="/nodes/new-chain">新建链式节点</a>
-        <a class="link-btn" href="/nodes/new-import">导入节点</a>
+
+      <div class="toolbar-right">
+        <label class="search-box" aria-label="搜索节点">
+          <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input type="text" id="nodeSearchInput" placeholder="搜索节点名、IP、协议或标签">
+        </label>
+        <div class="toolbar-create-actions">
+          <a class="btn btn-primary link-plain" href="/nodes/new">
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            <span>新建节点</span>
+          </a>
+          <a class="btn link-plain" href="/nodes/new-chain">链式</a>
+          <a class="ghost-btn link-plain" href="/nodes/new-import">导入</a>
+        </div>
       </div>
     </div>
 
     <div class="toolbar-tags-row">
       <details class="tag-add-popover">
-        <summary class="small-btn tag-add-icon" title="添加标签" aria-label="添加标签">+</summary>
+        <summary title="添加标签" aria-label="添加标签">+ 标签</summary>
         <form class="tag-create-form" method="post" action="/tags">
-          <input type="text" name="name" placeholder="YUN / 家宽 / 线路" maxlength="20">
+          <input type="text" name="name" placeholder="例如：家宽 / 优化" maxlength="20" required>
           <div class="color-dots">
             {% for color in tag_colors %}
               <label class="color-dot" style="--tag-color: {{ color }}" title="{{ color }}">
@@ -160,7 +241,7 @@
               </label>
             {% endfor %}
           </div>
-          <button class="small-btn primary-small" type="submit">添加</button>
+          <button class="small-btn btn-primary" type="submit">添加</button>
         </form>
       </details>
 
@@ -169,7 +250,9 @@
         {% for tag in tags %}
           <form method="post" action="/tags/{{ tag.tag_id }}/delete" onsubmit="return confirm('删除标签 {{ tag.name }}？');">
             <span class="tag-chip" style="--tag-color: {{ tag.color }}">{{ tag.name }}</span>
-            <button class="tag-delete" type="submit" title="删除标签">×</button>
+            <button class="tag-delete" type="submit" title="删除标签" aria-label="删除标签">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
           </form>
         {% endfor %}
       </div>
@@ -183,18 +266,25 @@
     <div class="tab-panel-head">
       <div>
         <div class="tab-title">直连节点</div>
-        <div class="panel-subtitle">普通 VLESS + Reality / Cloudflare WS 入口。</div>
+        <div class="panel-subtitle">VLESS Reality / Hysteria2 / AnyTLS / Cloudflare WS 入口。</div>
       </div>
+      <span class="refresh-countdown" title="自动刷新倒计时">
+        <span id="refreshCountdownText">60s</span>
+        <button type="button" onclick="window.location.reload()" title="立即刷新" aria-label="立即刷新">
+          <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+      </span>
     </div>
-    {{ node_table(direct_nodes, '暂无直连节点。') }}
+    {{ node_table(direct_nodes, '暂无直连节点，点击右上角「新建节点」开始部署。') }}
   </div>
 
   <div class="node-tab-panel" data-tab-panel="chain" role="tabpanel" hidden>
     <div class="tab-panel-head">
       <div>
         <div class="tab-title">链式节点</div>
-        <div class="panel-subtitle">前置入口 → 后端落地。</div>
+        <div class="panel-subtitle">前置入口 → 后端落地转发。</div>
       </div>
+      <a class="btn link-plain" href="/nodes/new-chain">新建链式</a>
     </div>
     {{ node_table(chain_nodes, '暂无链式节点。') }}
   </div>
@@ -203,41 +293,56 @@
     <div class="tab-panel-head">
       <div>
         <div class="tab-title">导入节点</div>
-        <div class="panel-subtitle">外部 VLESS 链接导入，无需 VPS SSH 凭据。</div>
+        <div class="panel-subtitle">外部 VLESS 链接导入，无需 SSH 凭据，可用于订阅或链式落地。</div>
       </div>
       <div class="toolbar-create-actions">
-        <form method="post" action="/import-groups" style="display:flex;gap:6px;margin:0;">
-          <input name="name" maxlength="40" required placeholder="新建分组名称" aria-label="新建导入节点组名称">
-          <button class="link-btn" type="submit">新建分组</button>
+        <form method="post" action="/import-groups" style="display:flex;gap:6px;margin:0;align-items:center;">
+          <input type="text" name="name" maxlength="40" required placeholder="新建分组名称" aria-label="新建导入节点组名称" style="width:150px;min-height:32px;padding:0 8px;">
+          <button class="btn" type="submit">建组</button>
         </form>
-        <a class="link-btn" href="/nodes/import">批量导入</a>
-        <a class="link-btn" href="/nodes/new-import">单节点导入</a>
+        <a class="btn link-plain" href="/nodes/import">批量导入</a>
+        <a class="ghost-btn link-plain" href="/nodes/new-import">单条导入</a>
       </div>
     </div>
     {% for group in import_groups %}
-    <div class="tab-panel-head" style="margin-top:14px;"><div class="tab-title">{{ group.name }} <span>{{ group.nodes|length }}</span></div><div class="toolbar-create-actions">
-      {{ subscription_buttons(group.subscription_urls, group.name, group.subscription_scope) }}
-      <a class="link-btn" href="/nodes/import?group_id={{ group.group_id }}">向此组批量导入</a>
-      <form method="post" action="/import-groups/{{ group.group_id }}/delete" onsubmit="return confirm('删除分组后，组内节点会变为未分组。确定继续？');"><button class="icon-btn danger-btn" type="submit" title="删除分组" aria-label="删除分组">×</button></form>
-    </div></div>
+    <div class="tab-panel-head" style="margin-top:16px;">
+      <div class="tab-title">{{ group.name }} <span>{{ group.nodes|length }}</span></div>
+      <div class="toolbar-create-actions">
+        {{ subscription_buttons(group.subscription_urls, group.name, group.subscription_scope) }}
+        <a class="small-btn btn link-plain" href="/nodes/import?group_id={{ group.group_id }}">导入此组</a>
+        <form method="post" action="/import-groups/{{ group.group_id }}/delete" onsubmit="return confirm('删除分组后，组内节点会变为未分组。确定继续？');" style="margin:0;">
+          <button class="icon-btn danger-btn" type="submit" title="删除分组" aria-label="删除分组">
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+          </button>
+        </form>
+      </div>
+    </div>
     {{ node_table(group.nodes, '此分组暂无节点。') }}
     {% endfor %}
-    {% if ungrouped_import_nodes %}<div class="tab-panel-head" style="margin-top:14px;"><div class="tab-title">未分组 <span>{{ ungrouped_import_nodes|length }}</span></div></div>{{ node_table(ungrouped_import_nodes, '暂无未分组节点。') }}{% endif %}
+    {% if ungrouped_import_nodes %}
+    <div class="tab-panel-head" style="margin-top:16px;">
+      <div class="tab-title">未分组 <span>{{ ungrouped_import_nodes|length }}</span></div>
+    </div>
+    {{ node_table(ungrouped_import_nodes, '暂无未分组节点。') }}
+    {% endif %}
+    {% if not import_groups and not ungrouped_import_nodes %}
+    <div class="empty-box">暂无导入节点。</div>
+    {% endif %}
   </div>
 </section>
 
 <div class="modal-backdrop" id="rotateTokenModal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rotateTokenTitle">
-    <div class="modal-kicker">Subscription token</div>
+    <div class="modal-kicker">订阅安全</div>
     <div class="modal-title" id="rotateTokenTitle">确认轮换订阅 token？</div>
     <div class="modal-copy" id="rotateTokenMessage">
-      轮换后，当前 token 会在 24 小时后失效。请尽快把 v2rayN / Clash 客户端里的订阅链接更新为新 token。
+      轮换后，旧 token 将在 24 小时后失效。请尽快把 v2rayNG / sing-box / Clash 客户端里的订阅链接更新为新 token。
     </div>
     <div class="modal-token-note" id="rotateTokenResult" hidden></div>
     <div class="modal-actions">
       <button class="ghost-btn" type="button" id="rotateTokenCancel">取消</button>
-      <button class="link-btn" type="button" id="rotateTokenConfirm">确认轮换</button>
-      <button class="link-btn" type="button" id="rotateTokenClose" hidden>知道了</button>
+      <button class="btn btn-primary" type="button" id="rotateTokenConfirm">确认</button>
+      <button class="btn btn-primary" type="button" id="rotateTokenClose" hidden>关闭</button>
     </div>
   </div>
 </div>
@@ -255,7 +360,7 @@
       const kind = button.dataset.subKind || 'v2rayng';
       const nextUrl = subscriptionUrls?.[activeScope]?.[kind];
       const label = activeScope === 'chain' ? '链式' : (activeScope === 'imported' ? '导入节点' : '直连');
-      const kindLabel = kind === 'clash' ? 'Clash' : (kind === 'singbox' ? 'sing-box / NekoBox' : 'v2rayNG');
+      const kindLabel = kind === 'clash' ? 'Clash' : (kind === 'singbox' ? 'sing-box / NekoBox' : (kind === 'singbox_json' ? 'sing-box JSON' : 'v2rayNG'));
       button.dataset.subScope = activeScope;
       button.title = `复制${label} ${kindLabel} 订阅 URL`;
       button.setAttribute('aria-label', button.title);
@@ -279,6 +384,7 @@
     });
     if (updateHash) {
       history.replaceState(null, '', `#${normalizedTarget}`);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
     }
     updateCurrentSubscriptionButtons();
   }
@@ -286,8 +392,36 @@
   tabs.forEach((tab) => {
     tab.addEventListener('click', () => activateTab(tab.dataset.tabTarget, true));
   });
+  window.addEventListener('hashchange', () => {
+    const target = window.location.hash.replace('#', '');
+    if (['direct', 'chain', 'imported'].includes(target) && target !== activeScope) {
+      activateTab(target, false);
+    }
+  });
   activateTab(window.location.hash.replace('#', '') || 'direct');
 
+  // Client-side search filter
+  const searchInput = document.getElementById('nodeSearchInput');
+  if (searchInput) {
+    searchInput.addEventListener('input', () => {
+      const q = searchInput.value.trim().toLowerCase();
+      document.querySelectorAll('[data-filter-row]').forEach((row) => {
+        const hay = row.dataset.filterText || '';
+        row.style.display = (!q || hay.includes(q)) ? '' : 'none';
+      });
+    });
+  }
+
+  let statusRefreshRemaining = Math.floor(STATUS_REFRESH_MS / 1000);
+  const countdownEl = document.getElementById('refreshCountdownText');
+  if (countdownEl) {
+    countdownEl.textContent = `${statusRefreshRemaining}s`;
+    window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      statusRefreshRemaining = Math.max(0, statusRefreshRemaining - 1);
+      countdownEl.textContent = `${statusRefreshRemaining}s`;
+    }, 1000);
+  }
   let statusRefreshTimer = window.setTimeout(() => window.location.reload(), STATUS_REFRESH_MS);
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) window.location.reload();
@@ -313,9 +447,8 @@
     rotateCancel.hidden = false;
     rotateClose.hidden = true;
     rotateConfirm.disabled = false;
-    rotateConfirm.textContent = '确认轮换';
-      rotateMessage.textContent = '轮换后，当前 token 会在 24 小时后失效。请尽快把 v2rayNG / sing-box / Clash 客户端里的订阅链接更新为新 token。';
-
+    rotateConfirm.textContent = '确认';
+    rotateMessage.textContent = '轮换后，旧 token 将在 24 小时后失效。请尽快把 v2rayNG / sing-box / Clash 客户端里的订阅链接更新为新 token。';
     rotateResult.hidden = true;
     rotateResult.textContent = '';
   }
@@ -346,7 +479,7 @@
         }
         rotateMessage.textContent = data.message || '订阅 token 已轮换。旧 token 将继续保留 24 小时可用，请尽快更新客户端订阅。';
         rotateResult.hidden = false;
-        rotateResult.innerHTML = `当前 token：<code>${data.subscription_token.slice(0, 8)}…${data.subscription_token.slice(-6)}</code>${data.previous_expires_at ? `<span>旧 token 保留至 ${data.previous_expires_at.slice(0, 19).replace('T', ' ')} UTC。</span>` : ''}`;
+        rotateResult.innerHTML = `当前 token：<code class="tabular">${data.subscription_token.slice(0, 8)}…${data.subscription_token.slice(-6)}</code>${data.previous_expires_at ? `<span>旧 token 保留至 ${data.previous_expires_at.slice(0, 19).replace('T', ' ')} UTC。</span>` : ''}`;
         rotateConfirm.hidden = true;
         rotateCancel.hidden = true;
         rotateClose.hidden = false;

@@ -3,34 +3,34 @@
 {% block content %}
 <section class="panel form-panel">
   <div class="panel-head">
-      <div>
-        <div class="panel-title">{{ title }}</div>
-        <div class="panel-subtitle">
-          {% if is_chain_form %}
-          创建独立链式节点记录：复用前置节点现有入口，通过链式专用用户 + 路由规则转发到后端，不新增公网端口。
-          {% elif is_import_form %}
-          仅导入现成 VLESS 链接：不保存 SSH 信息，不执行远端部署；只用于订阅和链式落地。
-          {% elif is_tunnel_form %}
-          创建 Cloudflare Tunnel 节点：只填写 SSH、应用路由域名和 Tunnel token，本机默认监听 8080。
-          {% else %}
-          创建普通节点，可选 VLESS Reality、Hysteria2 或 Cloudflare Tunnel。
-          {% endif %}
-        </div>
-      </div>
+    <div>
+      <h2 class="panel-title">{{ title }}</h2>
+      <p class="panel-subtitle">
+        {% if is_chain_form %}
+        复用前置节点现有入口，通过链式专用用户与路由规则转发到后端，不新增公网端口。
+        {% elif is_import_form %}
+        仅导入现成 VLESS 链接，不保存 SSH 凭据，仅用于订阅和链式落地。
+        {% elif is_tunnel_form %}
+        Cloudflare Tunnel 模式：本机默认监听 8080。
+        {% else %}
+        支持 VLESS Reality、Hysteria2、AnyTLS 与 Cloudflare Tunnel。
+        {% endif %}
+      </p>
+    </div>
 
     <div class="panel-actions">
       {% if is_chain_form %}
-      <a class="ghost-btn link-plain" href="/nodes/new">切到单节点</a>
-      <a class="ghost-btn link-plain" href="/nodes/new-import">导入节点</a>
-      <a class="ghost-btn link-plain" href="/nodes/import">批量导入</a>
+      <a class="ghost-btn link-plain" href="/nodes/new">单节点</a>
+      <a class="ghost-btn link-plain" href="/nodes/new-import">导入</a>
+      <a class="ghost-btn link-plain" href="/nodes/import">批量</a>
       {% elif is_import_form %}
-      <a class="ghost-btn link-plain" href="/nodes/new">切到单节点</a>
-      <a class="ghost-btn link-plain" href="/nodes/new-chain">新建链式节点</a>
-      <a class="ghost-btn link-plain" href="/nodes/import">批量导入</a>
+      <a class="ghost-btn link-plain" href="/nodes/new">单节点</a>
+      <a class="ghost-btn link-plain" href="/nodes/new-chain">链式</a>
+      <a class="ghost-btn link-plain" href="/nodes/import">批量</a>
       {% else %}
-      <a class="ghost-btn link-plain" href="/nodes/new-chain">新建链式节点</a>
-      <a class="ghost-btn link-plain" href="/nodes/new-import">导入节点</a>
-      <a class="ghost-btn link-plain" href="/nodes/import">批量导入</a>
+      <a class="ghost-btn link-plain" href="/nodes/new-chain">链式</a>
+      <a class="ghost-btn link-plain" href="/nodes/new-import">导入</a>
+      <a class="ghost-btn link-plain" href="/nodes/import">批量</a>
       {% endif %}
       <a class="ghost-btn link-plain" href="{% if node_id %}/nodes/{{ node_id }}{% else %}{% if is_import_form %}/nodes#imported{% elif is_chain_form %}/nodes#chain{% else %}/nodes#direct{% endif %}{% endif %}">返回</a>
     </div>
@@ -50,13 +50,13 @@
     <div class="form-grid">
       <label class="full-span">
         <span>节点名</span>
-        <input type="text" name="name" value="{{ form_values['name'] }}" required>
+        <input type="text" name="name" value="{{ form_values['name'] }}" placeholder="例如：RN-圣何塞-01" required>
       </label>
 
       {% if is_chain_form %}
       <input type="hidden" name="protocol_type" value="{{ protocol_chain }}">
       <div class="full-span">
-        <div class="field-note">链式节点必须选择一个 Reality 前置节点；后端可选择 Reality 或仅导入 VLESS 落地节点。客户端最终连接前置节点，后端作为落地出口。</div>
+        <div class="field-note">请选择一个 Reality 前置节点与一个落地后端节点（支持 Reality 或导入节点）。</div>
       </div>
       <label>
         <span>前置节点</span>
@@ -75,16 +75,13 @@
           {% if item['protocol_type'] == protocol_import %}
           <option value="{{ item['node_id'] }}" {% if form_values.get('backend_node_id') == item['node_id'] %}selected{% endif %}>{{ item['name'] }} · 仅导入 · {{ item['ip'] }}:{{ item['public_port'] }}</option>
           {% elif item['protocol_type'] == protocol_tunnel %}
-          <option value="{{ item['node_id'] }}" {% if form_values.get('backend_node_id') == item['node_id'] %}selected{% endif %}>{{ item['name'] }} · tunnel · {{ item['cf_host'] }}:443</option>
+          <option value="{{ item['node_id'] }}" {% if form_values.get('backend_node_id') == item['node_id'] %}selected{% endif %}>{{ item['name'] }} · Tunnel · {{ item['cf_host'] }}:443</option>
           {% else %}
           <option value="{{ item['node_id'] }}" {% if form_values.get('backend_node_id') == item['node_id'] %}selected{% endif %}>{{ item['name'] }} · Reality · {{ item['ip'] }}:{{ item['public_port'] }}</option>
           {% endif %}
           {% endfor %}
         </select>
       </label>
-      <div class="full-span">
-        <div class="field-note">链式节点不填写端口：沿用前置节点的现有公网入口，后续由部署逻辑写入链式专用用户与路由规则。</div>
-      </div>
       <input type="hidden" name="chain_mode" value="{{ chain_mode }}">
       <input type="hidden" name="ip" value="{{ form_values.get('ip', '') }}">
       <input type="hidden" name="ssh_port" value="{{ form_values.get('ssh_port', '') }}">
@@ -101,36 +98,33 @@
       <input type="hidden" name="ssh_password" value="{{ form_values.get('ssh_password', '') }}">
       <input type="hidden" name="public_port" value="{{ form_values.get('public_port', '') }}">
       <input type="hidden" name="listen_port" value="{{ form_values.get('listen_port', '') }}">
-      <label class="full-span {% if mode == 'edit' %}readonly-field{% endif %}">
+      <label class="full-span">
         <span>VLESS 链接</span>
         <textarea name="last_vless_link" rows="5" placeholder="vless://..." {% if mode == 'edit' %}readonly{% else %}required{% endif %}>{{ form_values.get('last_vless_link', '') }}</textarea>
       </label>
-      <label>
-        <span>导入节点组</span>
+      <div class="full-span">
+        <div class="field-note" style="margin-bottom:6px;font-weight:500;color:var(--text-2);">导入节点组</div>
         <div class="checkbox-list">
           <label><input type="checkbox" name="import_group_ids" value="" {% if not form_values.get('import_group_ids') %}checked{% endif %}> 未分组</label>
           {% for group in import_groups %}<label><input type="checkbox" name="import_group_ids" value="{{ group.group_id }}" {% if group.group_id in form_values.get('import_group_ids', []) %}checked{% endif %}> {{ group.name }}</label>{% endfor %}
         </div>
-      </label>
+      </div>
       <label>
         <span>地区代码覆盖</span>
-        <input type="text" name="manual_country_code" value="{{ form_values.get('manual_country_code', '') }}" maxlength="2" placeholder="node.example.com">
+        <input type="text" name="manual_country_code" value="{{ form_values.get('manual_country_code', '') }}" maxlength="2" placeholder="JP / HK / US">
       </label>
       <label>
         <span>地区显示名</span>
         <input type="text" name="manual_region_label" value="{{ form_values.get('manual_region_label', '') }}" placeholder="日本 / 香港 / 美国">
       </label>
-      <div class="full-span">
-        <div class="field-note">导入后会解析并显示链接中的主机、端口和备注。编辑时只允许修改节点名与地区；原始链接不在此处改写。</div>
-      </div>
       {% else %}
       <label>
         <span>协议</span>
         <select name="protocol_type" id="protocol-select">
-          <option value="{{ protocol_direct }}" {% if form_values.get('protocol_type') in ['', protocol_direct] %}selected{% endif %}>vless</option>
-          <option value="{{ protocol_hysteria2 }}" {% if form_values.get('protocol_type') == protocol_hysteria2 %}selected{% endif %}>hysteria2</option>
-          <option value="{{ protocol_anytls }}" {% if form_values.get('protocol_type') == protocol_anytls %}selected{% endif %}>anytls</option>
-          <option value="{{ protocol_tunnel }}" {% if form_values.get('protocol_type') == protocol_tunnel %}selected{% endif %}>tunnel</option>
+          <option value="{{ protocol_direct }}" {% if form_values.get('protocol_type') in ['', protocol_direct] %}selected{% endif %}>VLESS Reality</option>
+          <option value="{{ protocol_hysteria2 }}" {% if form_values.get('protocol_type') == protocol_hysteria2 %}selected{% endif %}>Hysteria2</option>
+          <option value="{{ protocol_anytls }}" {% if form_values.get('protocol_type') == protocol_anytls %}selected{% endif %}>AnyTLS</option>
+          <option value="{{ protocol_tunnel }}" {% if form_values.get('protocol_type') == protocol_tunnel %}selected{% endif %}>Cloudflare Tunnel</option>
         </select>
       </label>
       <label>
@@ -148,27 +142,36 @@
       <label class="full-span">
         <span>SSH 密码</span>
         <div class="secret-input-row">
-          <input type="password" name="ssh_password" id="ssh-password-input" value="{{ form_values['ssh_password'] }}" autocomplete="new-password" required>
+          <input type="password" name="ssh_password" id="ssh-password-input" value="{{ '' if mode == 'edit' else form_values['ssh_password'] }}" autocomplete="new-password" {% if mode == 'edit' %}placeholder="留空则保持原密码不变"{% else %}required{% endif %}>
           <button class="ghost-btn secret-toggle" type="button" data-secret-toggle="ssh-password-input" aria-label="显示或隐藏 SSH 密码">显示</button>
         </div>
       </label>
 
       <label class="deploy-port-only">
         <span>公网端口</span>
-        <input type="number" name="public_port" value="{{ form_values['public_port'] }}" min="1" max="65535">
+        <input type="number" name="public_port" value="{{ form_values['public_port'] }}" min="1" max="65535" placeholder="例如：8443">
       </label>
       <label class="deploy-port-only">
         <span>内网监听端口</span>
-        <input type="number" name="listen_port" value="{{ form_values['listen_port'] }}" min="1" max="65535">
+        <input type="number" name="listen_port" value="{{ form_values['listen_port'] }}" min="1" max="65535" placeholder="独立 IP 同公网端口">
       </label>
-      <label class="sni-target-only">
-        <span data-vless-label="Reality 伪装目标" data-hy2-label="Hysteria2 SNI" data-anytls-label="AnyTLS SNI">Reality 伪装目标</span>
-        <input type="text" name="selected_reality_target" value="{{ form_values.get('selected_reality_target') or 'www.example.com' }}" placeholder="www.example.com">
+      <label class="sni-target-only full-span">
+        <span data-vless-label="Reality 伪装目标域名" data-hy2-label="Hysteria2 SNI" data-anytls-label="AnyTLS SNI">Reality 伪装目标域名</span>
+        <div class="secret-input-row">
+          <input type="text" name="selected_reality_target" id="reality-target-input" list="reality-target-list" value="{{ form_values.get('selected_reality_target') or 'www.example.com' }}" placeholder="www.microsoft.com">
+          <button class="btn" type="button" id="reality-target-probe-btn">预检</button>
+        </div>
+        <datalist id="reality-target-list">
+          {% for rt in reality_targets or [] %}
+          <option value="{{ rt.domain }}">{{ rt.note }}</option>
+          {% endfor %}
+        </datalist>
+        <div class="probe-result-note" id="reality-probe-result" hidden></div>
       </label>
       <div class="full-span sni-target-only">
-        <div class="field-note vless-note">只填域名，不带 https:// 和端口；脚本会同时写入 Reality server_name / handshake server，端口固定 443。</div>
-        <div class="field-note hy2-note">Hysteria2 使用此域名作为 SNI，并自动生成带 SAN 的自签证书。</div>
-        <div class="field-note anytls-note">AnyTLS 使用此域名作为 SNI，并自动生成带 SAN 的自签证书。</div>
+        <div class="field-note vless-note">仅填写域名（不含 https:// 和端口）。独立 IP 如 443 被占用，请将上方公网端口与监听端口改为空闲端口（如 8443）。</div>
+        <div class="field-note hy2-note">Hysteria2 使用此域名作为 SNI，并自动生成带 SAN 的自签证书（UDP 端口）。</div>
+        <div class="field-note anytls-note">AnyTLS 使用此域名作为 SNI，并自动生成带 SAN 的自签证书（TCP 端口）。</div>
       </div>
       <label class="hy2-only">
         <span>HY2 上行 Mbps</span>
@@ -189,7 +192,7 @@
       <label class="full-span tunnel-only">
         <span>Tunnel token</span>
         <div class="secret-input-row">
-          <input type="password" name="cf_tunnel_token" id="cf-token-input" value="{{ form_values.get('cf_tunnel_token', '') }}" autocomplete="off">
+          <input type="password" name="cf_tunnel_token" id="cf-token-input" value="{{ '' if mode == 'edit' else form_values.get('cf_tunnel_token', '') }}" autocomplete="off" {% if mode == 'edit' %}placeholder="留空则保持原 Token 不变" data-optional-on-edit="1"{% endif %}>
           <button class="ghost-btn secret-toggle" type="button" data-secret-toggle="cf-token-input" id="cf-token-toggle" aria-label="显示或隐藏 Tunnel token">显示</button>
           <button class="ghost-btn" type="button" id="cf-token-copy">复制</button>
         </div>
@@ -204,16 +207,14 @@
         <input type="text" name="manual_region_label" value="{{ form_values.get('manual_region_label', '') }}" placeholder="日本 / 香港 / 美国">
       </label>
       <div class="full-span">
-        <div class="field-note tunnel-note">Tunnel 模式默认本机 8080；Cloudflare Zero Trust 的 Public Hostname / 应用路由需要指向该本地端口。</div>
-        <div class="field-note vless-note">VLESS 模式这里可填固定 IP 或 DDNS 域名；Reality 伪装目标可自定义，留默认即可；地区留空则自动按当前解析 IP 识别，手动填写后优先使用手动值。</div>
-        <div class="field-note hy2-note">Hysteria2 模式会生成 hy2:// 分享链接，公网端口和监听端口沿用这里填写的端口。</div>
-        <div class="field-note anytls-note">AnyTLS 模式会生成 anytls:// 分享链接，公网端口和监听端口沿用这里填写的端口。</div>
+        <div class="field-note tunnel-note">Tunnel 模式默认本机 8080；Cloudflare Zero Trust 的 Public Hostname 需指向该本地端口。</div>
       </div>
       {% endif %}
     </div>
 
     <div class="form-footer">
-      <button type="submit">{% if mode == 'edit' %}保存修改{% else %}{% if is_chain_form %}创建链式节点{% elif is_import_form %}导入节点{% else %}创建节点{% endif %}{% endif %}</button>
+      <a class="ghost-btn link-plain" href="{% if node_id %}/nodes/{{ node_id }}{% else %}/nodes{% endif %}">取消</a>
+      <button class="btn-primary" type="submit">{% if mode == 'edit' %}保存{% else %}{% if is_chain_form %}创建链式节点{% elif is_import_form %}导入节点{% else %}创建节点{% endif %}{% endif %}</button>
     </div>
   </form>
 </section>
@@ -228,7 +229,7 @@
   const toggleRequired = (selector, required) => {
     document.querySelectorAll(selector).forEach((el) => {
       el.querySelectorAll('input, select, textarea').forEach((input) => {
-        if (required) input.setAttribute('required', 'required');
+        if (required && !input.dataset.optionalOnEdit) input.setAttribute('required', 'required');
         else input.removeAttribute('required');
       });
     });
@@ -264,18 +265,43 @@
     });
   });
 
+  const rtInput = document.getElementById('reality-target-input');
+  const rtProbeBtn = document.getElementById('reality-target-probe-btn');
+  const rtProbeOut = document.getElementById('reality-probe-result');
+  if (rtInput && rtProbeBtn && rtProbeOut) {
+    rtProbeBtn.addEventListener('click', async () => {
+      const domain = (rtInput.value || '').trim();
+      if (!domain) return;
+      rtProbeBtn.disabled = true;
+      rtProbeBtn.textContent = '检测中';
+      rtProbeOut.hidden = false;
+      rtProbeOut.textContent = '正在执行 TLS 1.3 + H2 握手预检…';
+      try {
+        const res = await fetch('/api/reality-targets/probe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domain }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          rtProbeOut.innerHTML = `<span class="badge online">可用</span> <span class="mono tabular">${data.tls_version} · ${data.alpn} · ${data.latency_ms}ms</span>`;
+        } else {
+          rtProbeOut.innerHTML = `<span class="badge failed">异常</span> <span>${data.error || '探测失败'}</span>`;
+        }
+      } catch (_) {
+        rtProbeOut.innerHTML = '<span class="badge failed">探测请求失败</span>';
+      } finally {
+        rtProbeBtn.disabled = false;
+        rtProbeBtn.textContent = '预检';
+      }
+    });
+  }
+
   const token = document.getElementById('cf-token-input');
   const copyBtn = document.getElementById('cf-token-copy');
   if (token && copyBtn) {
     copyBtn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(token.value || '');
-        copyBtn.textContent = '已复制';
-        setTimeout(() => copyBtn.textContent = '复制', 1200);
-      } catch (_) {
-        token.select();
-        document.execCommand('copy');
-      }
+      await copyText(token.value || '', copyBtn);
     });
   }
 })();

@@ -1507,3 +1507,500 @@ def test_create_hysteria2_node_and_subscription_payload() -> None:
     assert "certificate-public-key-sha256: ssCh2aPU5fZ4kBI0VniavN7wEjRWeJq83vASNFZ4mrA=" not in clash_payload
     assert "up: 200 Mbps" in clash_payload
     assert "down: 1000 Mbps" in clash_payload
+
+
+def test_healthz_endpoint_returns_ok() -> None:
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["status"] == "healthy"
+
+
+def test_secrets_encrypted_at_rest_and_transparently_decrypted() -> None:
+    from app.crypto import is_encrypted
+    from app.db import get_conn, redact_sensitive_text
+
+    login()
+    secret_pw = "UltraSecretPass!99"
+    cf_tok = "eyJtest_tunnel_token_value_123456"
+    resp = client.post(
+        "/nodes/new",
+        data={
+            "name": "CRYPTO_TEST_NODE",
+            "ip": "198.51.100.77",
+            "ssh_port": "2222",
+            "ssh_user": "root",
+            "ssh_password": secret_pw,
+            "protocol_type": "cf_vless_ws",
+            "cf_host": "crypto.example.com",
+            "cf_tunnel_token": cf_tok,
+            "ws_port": "8080",
+            "ws_path": "/",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    node_id = resp.headers["location"].rsplit("/", 1)[-1]
+
+    with get_conn() as conn:
+        raw_row = conn.execute(
+            "SELECT ssh_password, cf_tunnel_token FROM nodes WHERE node_id = ?",
+            (node_id,),
+        ).fetchone()
+    assert is_encrypted(raw_row["ssh_password"])
+    assert secret_pw not in raw_row["ssh_password"]
+    assert is_encrypted(raw_row["cf_tunnel_token"])
+    assert cf_tok not in raw_row["cf_tunnel_token"]
+
+    node = get_node(node_id)
+    assert node["ssh_password"] == secret_pw
+    assert node["cf_tunnel_token"] == cf_tok
+
+    # Redaction should catch both plaintext and encrypted representations
+    redacted = redact_sensitive_text(f"pw={secret_pw} tok={cf_tok}")
+    assert secret_pw not in redacted
+    assert cf_tok not in redacted
+
+    # Edit form should NOT leak plaintext secret in HTML and blank submit preserves existing secret
+    edit_page = client.get(f"/nodes/{node_id}/edit")
+    assert edit_page.status_code == 200
+    assert secret_pw not in edit_page.text
+    assert cf_tok not in edit_page.text
+
+    edit_resp = client.post(
+        f"/nodes/{node_id}/edit",
+        data={
+            "name": "CRYPTO_TEST_NODE_RENAMED",
+            "ip": "198.51.100.77",
+            "ssh_port": "2222",
+            "ssh_user": "root",
+            "ssh_password": "",
+            "protocol_type": "cf_vless_ws",
+            "cf_host": "crypto.example.com",
+            "cf_tunnel_token": "",
+            "ws_port": "8080",
+            "ws_path": "/",
+        },
+        follow_redirects=False,
+    )
+    assert edit_resp.status_code == 303
+    updated = get_node(node_id)
+    assert updated["name"] == "CRYPTO_TEST_NODE_RENAMED"
+    assert updated["ssh_password"] == secret_pw
+    assert updated["cf_tunnel_token"] == cf_tok
+
+
+def test_login_rate_limiting_and_open_redirect_protection() -> None:
+    from app.auth import login_rate_limiter, sanitize_return_to
+
+    assert sanitize_return_to("//evil.example.com") == "/nodes"
+    assert sanitize_return_to("https://evil.example.com/phish") == "/nodes"
+    assert sanitize_return_to("/nodes#chain") == "/nodes#chain"
+    assert sanitize_return_to("nodes") == "/nodes"
+
+    login_rate_limiter._attempts.clear()
+    try:
+        for _ in range(10):
+            r = client.post("/login", data={"username": "admin", "password": "wrong-password"})
+            assert r.status_code == 401
+        blocked = client.post("/login", data={"username": "admin", "password": "wrong-password"})
+        assert blocked.status_code == 429
+    finally:
+        login_rate_limiter._attempts.clear()
+
+
+def test_remote_executor_uses_sshpass_env_not_cli_arg(monkeypatch) -> None:
+    from app.deployer import RemoteExecutor
+
+    captured = {}
+
+    class DummyProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return DummyProc()
+
+    monkeypatch.setattr("app.deployer.subprocess.run", fake_run)
+    executor = RemoteExecutor(host="198.51.100.10", port=22, user="root", password="MySshPassword!1")
+    result = executor.run("echo ok")
+    assert result == "ok"
+    assert "-e" in captured["cmd"]
+    assert "-p" not in captured["cmd"][:3]
+    assert "MySshPassword!1" not in captured["cmd"]
+    assert captured["env"]["SSHPASS"] == "MySshPassword!1"
+
+
+def test_agent_script_hardening_real_telemetry_and_report_pruning(monkeypatch) -> None:
+    from app.db import get_conn, ingest_agent_report, mark_node_deployed_from_report
+    from app.deployer import build_agent_script
+
+    login()
+    resp = client.post(
+        "/nodes/new",
+        data={
+            "name": "MONITOR_TEST_NODE",
+            "ip": "198.51.100.88",
+            "ssh_port": "2288",
+            "ssh_user": "root",
+            "ssh_password": "mon-password",
+            "public_port": "44388",
+            "listen_port": "44388",
+            "protocol_type": "vless_reality_singbox",
+            "selected_reality_target": "www.example.com",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    node_id = resp.headers["location"].rsplit("/", 1)[-1]
+    node = get_node(node_id)
+
+    monkeypatch.setenv("NAT_WEBUI_PUBLIC_BASE_URL", "https://panel.example.com")
+    script = build_agent_script(node)
+    assert "umask 077" in script
+    assert "mktemp" in script
+    assert "sed -i" not in script
+    assert "singbox_running" in script
+    assert "port_listening" in script
+    assert "load_avg" in script
+    assert "mem_used_mb" in script
+    assert "degraded" in script
+
+    # Existing deployed link must not be overwritten by agent report
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE nodes SET status = 'deployed', last_vless_link = ? WHERE node_id = ?",
+            ("vless://11111111-1111-1111-1111-111111111111@198.51.100.88:44388?security=reality#ORIG", node_id),
+        )
+    mark_node_deployed_from_report(node_id, {"vless_link": "vless://22222222-2222-2222-2222-222222222222@evil.example.com:443#HIJACK"})
+    assert "ORIG" in get_node(node_id)["last_vless_link"]
+    assert "HIJACK" not in get_node(node_id)["last_vless_link"]
+
+    # Degraded report renders service warning badge and telemetry on detail page
+    from app.config import AGENT_REPORT_PATH
+    report_resp = client.post(
+        AGENT_REPORT_PATH,
+        json={
+            "node_id": node_id,
+            "agent_token": node["agent_token"],
+            "overall_status": "degraded",
+            "singbox_running": False,
+            "port_listening": False,
+            "singbox_version": "1.11.4",
+            "load_avg": "0.15,0.10,0.08",
+            "mem_used_mb": 128,
+            "mem_total_mb": 1024,
+        },
+    )
+    assert report_resp.status_code == 200
+    detail = client.get(f"/nodes/{node_id}")
+    assert detail.status_code == 200
+    assert "服务异常" in detail.text
+    assert "128 / 1024 MB" in detail.text
+    assert "1.11.4" in detail.text
+
+    # Report pruning keeps table bounded
+    for i in range(110):
+        ingest_agent_report(node_id, "online", json.dumps({"overall_status": "online", "seq": i}))
+    with get_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM agent_reports WHERE node_id = ?", (node_id,)).fetchone()[0]
+    assert count <= 100
+
+
+def test_remote_script_arm_arch_detection_and_chain_strip() -> None:
+    from app.chain_deployer import strip_front_chain_config
+    from app.deployer import build_remote_script
+
+    dummy_node = {
+        "node_id": "n_arm",
+        "name": "ARM_NODE",
+        "ip": "198.51.100.91",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "ssh_password": "pw",
+        "public_port": 44391,
+        "listen_port": 44391,
+        "protocol_type": "vless_reality_singbox",
+        "selected_reality_target": "www.example.com",
+    }
+    script = build_remote_script(
+        dummy_node,
+        singbox_config="{}",
+        node_meta="{}",
+        agent_script="#!/bin/sh\nexit 0\n",
+        singbox_archive_url="https://example.com/sing-box.tar.gz",
+        singbox_archive_name="sing-box.tar.gz",
+    )
+    assert "uname -m" in script
+    assert "aarch64|arm64" in script
+    assert "armv7l|armv7" in script
+
+    sample_cfg = {
+        "inbounds": [
+            {
+                "type": "vless",
+                "tag": "vless-in",
+                "users": [
+                    {"name": "direct-user", "uuid": "u-direct"},
+                    {"name": "chain-abc123", "uuid": "u-chain"},
+                ],
+            }
+        ],
+        "outbounds": [
+            {"type": "direct", "tag": "direct"},
+            {"type": "vless", "tag": "chain-abc123-out"},
+        ],
+        "route": {
+            "rules": [
+                {"auth_user": ["chain-abc123"], "outbound": "chain-abc123-out"},
+                {"protocol": "dns", "outbound": "direct"},
+            ],
+            "final": "direct",
+        },
+    }
+    cleaned = strip_front_chain_config(sample_cfg, chain_tag="chain-abc123")
+    assert [u["name"] for u in cleaned["inbounds"][0]["users"]] == ["direct-user"]
+    assert [o["tag"] for o in cleaned["outbounds"]] == ["direct"]
+    assert len(cleaned["route"]["rules"]) == 1
+
+
+def test_clash_ws_tunnel_and_native_singbox_json_subscription() -> None:
+    from app.db import get_conn, get_or_create_subscription_token
+    from app.main import _vless_link_to_clash_proxy
+    from app.singbox_sub import build_singbox_profile_json
+
+    ws_link = "vless://11111111-2222-3333-4444-555555555555@tunnel.example.com:443?encryption=none&security=tls&type=ws&host=tunnel.example.com&sni=tunnel.example.com&path=%2Fws#CF_TUNNEL_NODE"
+    clash_ws = _vless_link_to_clash_proxy(ws_link)
+    assert clash_ws is not None
+    assert clash_ws["network"] == "ws"
+    assert clash_ws["tls"] is True
+    assert clash_ws["ws-opts"]["path"] == "/ws"
+    assert "reality-opts" not in clash_ws
+    assert "flow" not in clash_ws
+
+    reality_link = "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@198.51.100.55:44355?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=PubKeySample123&sid=1a2b3c4d&type=tcp#REALITY_NODE"
+    hy2_link = "hysteria2://hy2pass@198.51.100.56:24443?sni=www.example.com&insecure=1&upmbps=200&downmbps=1000#HY2_NODE"
+    anytls_link = "anytls://anypass@198.51.100.57:34443?sni=www.example.com&insecure=1#ANYTLS_NODE"
+
+    profile_str = build_singbox_profile_json([reality_link, ws_link, hy2_link, anytls_link])
+    profile = json.loads(profile_str)
+    tags = [ob["tag"] for ob in profile["outbounds"]]
+    assert "NAT-WebUI" in tags
+    assert "auto" in tags
+    assert "direct" in tags
+    assert "REALITY_NODE" in tags
+    assert "CF_TUNNEL_NODE" in tags
+    assert "HY2_NODE" in tags
+    assert "ANYTLS_NODE" in tags
+
+    ob_by_tag = {ob["tag"]: ob for ob in profile["outbounds"]}
+    assert ob_by_tag["REALITY_NODE"]["tls"]["reality"]["public_key"] == "PubKeySample123"
+    assert ob_by_tag["CF_TUNNEL_NODE"]["transport"]["type"] == "ws"
+    assert ob_by_tag["HY2_NODE"]["type"] == "hysteria2"
+    assert ob_by_tag["ANYTLS_NODE"]["type"] == "anytls"
+
+    # HTTP endpoint /sub/{token}/singbox
+    token = get_or_create_subscription_token()
+    sub_resp = client.get(f"/sub/{token}/singbox?scope=all")
+    assert sub_resp.status_code == 200
+    assert "application/json" in sub_resp.headers["content-type"]
+    sub_json = sub_resp.json()
+    assert "outbounds" in sub_json
+    assert "inbounds" in sub_json
+
+    # Nodes page exposes singbox_json button
+    login()
+    nodes_html = client.get("/nodes").text
+    assert "singbox_json" in nodes_html
+
+
+def test_csrf_same_origin_guard_and_agent_payload_limit() -> None:
+    from app.config import AGENT_REPORT_PATH
+
+    login()
+    blocked = client.post(
+        "/tags",
+        data={"name": "evil"},
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert blocked.status_code == 403
+
+    huge = client.post(
+        AGENT_REPORT_PATH,
+        content=b"{" + b"a" * (17 * 1024) + b"}",
+        headers={"Content-Type": "application/json"},
+    )
+    assert huge.status_code == 413
+
+
+def test_ssh_tofu_records_first_key_and_blocks_mismatch() -> None:
+    import pytest
+    from app.ssh_tofu import HostKeyMismatchError, verify_or_record_host_key
+
+    saved = {}
+    node = {"node_id": "n_tofu", "ip": "198.51.100.42", "ssh_port": 22, "ssh_host_key_fingerprint": ""}
+
+    fp1 = verify_or_record_host_key(
+        node,
+        save_fingerprint_fn=lambda nid, fp: saved.__setitem__(nid, fp),
+        scanner_fn=lambda h, p: "SHA256:FIRSTKEY",
+    )
+    assert fp1 == "SHA256:FIRSTKEY"
+    assert saved["n_tofu"] == "SHA256:FIRSTKEY"
+
+    node_trusted = {**node, "ssh_host_key_fingerprint": "SHA256:FIRSTKEY"}
+    assert verify_or_record_host_key(
+        node_trusted,
+        save_fingerprint_fn=lambda nid, fp: None,
+        scanner_fn=lambda h, p: "SHA256:FIRSTKEY",
+    ) == "SHA256:FIRSTKEY"
+
+    with pytest.raises(HostKeyMismatchError):
+        verify_or_record_host_key(
+            node_trusted,
+            save_fingerprint_fn=lambda nid, fp: None,
+            scanner_fn=lambda h, p: "SHA256:DIFFERENT",
+        )
+
+
+def test_reality_targets_crud_probe_ssrf_and_visuals() -> None:
+    from app.db import ingest_agent_report, list_reality_targets
+    from app.main import build_deploy_steps, build_telemetry_sparklines
+    from app.reality_probe import probe_reality_target
+
+    # SSRF guard blocks loopback/private domains
+    res_bad = probe_reality_target("http://127.0.0.1:8080/test")
+    assert res_bad["ok"] is False
+
+    login()
+    page = client.get("/reality-targets")
+    assert page.status_code == 200
+    assert "www.microsoft.com" in page.text
+
+    add_resp = client.post(
+        "/reality-targets",
+        data={"domain": "custom.example.org", "note": "测试目标", "is_default": ""},
+        follow_redirects=False,
+    )
+    assert add_resp.status_code == 303
+    targets = list_reality_targets()
+    added = next(t for t in targets if t["domain"] == "custom.example.org")
+
+    form_html = client.get("/nodes/new").text
+    assert "reality-target-list" in form_html
+    assert "custom.example.org" in form_html
+
+    del_resp = client.post(f"/reality-targets/{added['target_id']}/delete", follow_redirects=False)
+    assert del_resp.status_code == 303
+
+    # 6-step deployment pipeline
+    steps = build_deploy_steps("[stage] ssh_probe\n[stage] system_probe\nERROR: fail", "failed", "system_probe")
+    assert len(steps) == 6
+    assert steps[0]["state"] == "done"
+    assert steps[1]["state"] == "failed"
+
+    # Rotate agent token + sparkline rendering
+    create_resp = client.post(
+        "/nodes/new",
+        data={
+            "name": "SPARK_NODE",
+            "ip": "198.51.100.66",
+            "ssh_port": "2266",
+            "ssh_user": "root",
+            "ssh_password": "spark-password",
+            "public_port": "44366",
+            "listen_port": "44366",
+            "protocol_type": "vless_reality_singbox",
+            "selected_reality_target": "www.example.com",
+        },
+        follow_redirects=False,
+    )
+    node_id = create_resp.headers["location"].rsplit("/", 1)[-1]
+    old_token = get_node(node_id)["agent_token"]
+    rot_resp = client.post(f"/nodes/{node_id}/rotate-agent-token", follow_redirects=False)
+    assert rot_resp.status_code == 303
+    assert get_node(node_id)["agent_token"] != old_token
+
+    for i, used in enumerate([100, 150, 200]):
+        ingest_agent_report(
+            node_id,
+            "online",
+            json.dumps({"mem_used_mb": used, "mem_total_mb": 1000, "load_avg": f"0.{i+1},0.1,0.1"}),
+        )
+    sparks = build_telemetry_sparklines(node_id)
+    assert sparks is not None
+    assert sparks["mem_count"] == 3
+    assert sparks["load_count"] == 3
+    detail_html = client.get(f"/nodes/{node_id}").text
+    assert "内存占用趋势" in detail_html
+    assert "sparkline-svg" in detail_html
+
+
+def test_reality_probe_persistence_set_default_and_ddns_config() -> None:
+    from app.db import get_node, list_reality_targets, save_reality_probe_result
+    from app.ddns import is_public_ip
+
+    assert is_public_ip("8.8.8.8") is True
+    assert is_public_ip("192.168.1.1") is False
+    assert is_public_ip("127.0.0.1") is False
+
+    login()
+    # Persist probe result & verify it survives GET /reality-targets refresh
+    save_reality_probe_result(
+        "www.apple.com",
+        {"ok": True, "tls_version": "TLSv1.3", "alpn": "h2", "latency_ms": 42, "error": ""},
+    )
+    page = client.get("/reality-targets").text
+    assert "TLSv1.3" in page
+    assert "42ms" in page
+
+    # Set default target
+    targets = list_reality_targets()
+    apple = next(t for t in targets if t["domain"] == "www.apple.com")
+    resp = client.post(f"/reality-targets/{apple['target_id']}/set-default", follow_redirects=False)
+    assert resp.status_code == 303
+    refreshed = list_reality_targets()
+    assert next(t for t in refreshed if t["domain"] == "www.apple.com")["is_default"] == 1
+
+    # Nodes page renders refresh countdown and mini telemetry header
+    nodes_html = client.get("/nodes").text
+    assert "负载 / 内存" in nodes_html
+    assert "refreshCountdownText" in nodes_html
+
+    # DDNS config encryption on node-detail
+    create_resp = client.post(
+        "/nodes/new",
+        data={
+            "name": "DDNS_HOME_NODE",
+            "ip": "home.example.com",
+            "ssh_port": "2244",
+            "ssh_user": "root",
+            "ssh_password": "home-password",
+            "public_port": "44344",
+            "listen_port": "44344",
+            "protocol_type": "vless_reality_singbox",
+            "selected_reality_target": "www.apple.com",
+        },
+        follow_redirects=False,
+    )
+    node_id = create_resp.headers["location"].rsplit("/", 1)[-1]
+    ddns_resp = client.post(
+        f"/nodes/{node_id}/ddns",
+        data={
+            "ddns_enabled": "1",
+            "ddns_provider": "cloudflare",
+            "ddns_domain": "home.example.com",
+            "ddns_zone_id": "zone_123",
+            "ddns_api_token": "cf_secret_ddns_token_99",
+        },
+        follow_redirects=False,
+    )
+    assert ddns_resp.status_code == 303
+    n = get_node(node_id)
+    assert n["ddns_enabled"] == 1
+    assert n["ddns_domain"] == "home.example.com"
+    assert n["ddns_api_token"] == "cf_secret_ddns_token_99"
