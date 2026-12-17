@@ -312,6 +312,19 @@ def node_to_form_values(node) -> dict[str, object]:
 
 
 
+def _default_reality_target_domain() -> str:
+    try:
+        targets = list_reality_targets()
+        for item in targets:
+            if item.get("is_default"):
+                return str(item.get("domain") or "").strip() or "www.example.com"
+        if targets:
+            return str(targets[0].get("domain") or "").strip() or "www.example.com"
+    except Exception:
+        pass
+    return "www.example.com"
+
+
 def default_form_values() -> dict[str, object]:
     return {
         "name": "",
@@ -327,7 +340,7 @@ def default_form_values() -> dict[str, object]:
         "chain_mode": CHAIN_MODE,
         "manual_country_code": "",
         "manual_region_label": "",
-        "selected_reality_target": "www.example.com",
+        "selected_reality_target": _default_reality_target_domain(),
         "cf_host": "",
         "cf_tunnel_token": "",
         "ws_port": 8080,

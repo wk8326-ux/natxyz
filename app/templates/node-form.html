@@ -157,19 +157,33 @@
         <span>内网监听端口</span>
         <input type="number" name="listen_port" value="{{ form_values['listen_port'] }}" min="1" max="65535" placeholder="独立 IP 同公网端口">
       </label>
-      <label class="sni-target-only full-span">
-        <span data-vless-label="Reality 伪装目标域名" data-hy2-label="Hysteria2 SNI" data-anytls-label="AnyTLS SNI" data-tuic-label="TUIC v5 SNI">Reality 伪装目标域名</span>
+      <div class="field-group sni-target-only full-span">
+        <label for="reality-target-input" data-vless-label="Reality 伪装目标域名" data-hy2-label="Hysteria2 SNI" data-anytls-label="AnyTLS SNI" data-tuic-label="TUIC v5 SNI">Reality 伪装目标域名</label>
         <div class="secret-input-row">
-          <input type="text" name="selected_reality_target" id="reality-target-input" list="reality-target-list" value="{{ form_values.get('selected_reality_target') or 'www.example.com' }}" placeholder="www.microsoft.com">
+          <div class="target-combobox" id="reality-target-combobox">
+            <input type="text" name="selected_reality_target" id="reality-target-input" autocomplete="off" value="{{ form_values.get('selected_reality_target') or 'www.example.com' }}" placeholder="www.microsoft.com">
+            <button class="target-combo-toggle" type="button" id="reality-target-toggle" aria-label="展开域名池选项" aria-expanded="false">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div class="target-combo-menu" id="reality-target-list" role="listbox" hidden>
+              {% for rt in reality_targets or [] %}
+              <button class="target-combo-item" type="button" role="option" data-target-domain="{{ rt.domain }}">
+                <span class="target-combo-main">
+                  <span class="mono">{{ rt.domain }}</span>
+                  {% if rt.is_default %}<span class="badge online">默认</span>{% endif %}
+                </span>
+                <span class="target-combo-meta">
+                  {% if rt.note %}<span>{{ rt.note }}</span>{% endif %}
+                  {% if rt.last_probe_ok == 1 and rt.last_latency_ms %}<span class="mono tabular">{{ rt.last_latency_ms }}ms</span>{% elif rt.last_probe_ok == 0 %}<span class="badge failed">异常</span>{% endif %}
+                </span>
+              </button>
+              {% endfor %}
+            </div>
+          </div>
           <button class="btn" type="button" id="reality-target-probe-btn">预检</button>
         </div>
-        <datalist id="reality-target-list">
-          {% for rt in reality_targets or [] %}
-          <option value="{{ rt.domain }}">{{ rt.note }}</option>
-          {% endfor %}
-        </datalist>
         <div class="probe-result-note" id="reality-probe-result" hidden></div>
-      </label>
+      </div>
       <div class="full-span sni-target-only">
         <div class="field-note vless-note">仅填写域名（不含 https:// 和端口）。独立 IP 如 443 被占用，请将上方公网端口与监听端口改为空闲端口（如 8443）。</div>
         <div class="field-note hy2-note">Hysteria2 使用此域名作为 SNI，并自动生成带 SAN 的自签证书（UDP 端口）。</div>
@@ -283,6 +297,61 @@
   });
 
   const rtInput = document.getElementById('reality-target-input');
+  const rtCombo = document.getElementById('reality-target-combobox');
+  const rtToggle = document.getElementById('reality-target-toggle');
+  const rtMenu = document.getElementById('reality-target-list');
+  if (rtInput && rtCombo && rtToggle && rtMenu) {
+    const rtItems = Array.from(rtMenu.querySelectorAll('.target-combo-item'));
+    const openMenu = (filterText) => {
+      const q = (filterText || '').trim().toLowerCase();
+      let visibleCount = 0;
+      rtItems.forEach((item) => {
+        const domain = (item.dataset.targetDomain || '').toLowerCase();
+        const text = (item.textContent || '').toLowerCase();
+        const matched = !q || domain.includes(q) || text.includes(q);
+        item.hidden = !matched;
+        if (matched) visibleCount += 1;
+      });
+      if (visibleCount === 0 && q) {
+        rtItems.forEach((item) => { item.hidden = false; });
+      }
+      rtMenu.hidden = rtItems.length === 0;
+      rtToggle.setAttribute('aria-expanded', rtMenu.hidden ? 'false' : 'true');
+      rtCombo.classList.toggle('is-open', !rtMenu.hidden);
+    };
+    const closeMenu = () => {
+      rtMenu.hidden = true;
+      rtToggle.setAttribute('aria-expanded', 'false');
+      rtCombo.classList.remove('is-open');
+    };
+    rtToggle.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (rtMenu.hidden) openMenu('');
+      else closeMenu();
+    });
+    rtInput.addEventListener('input', () => {
+      if (!rtMenu.hidden) openMenu(rtInput.value);
+    });
+    rtInput.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        openMenu('');
+      } else if (e.key === 'Escape') {
+        closeMenu();
+      }
+    });
+    rtItems.forEach((item) => {
+      item.addEventListener('click', () => {
+        rtInput.value = item.dataset.targetDomain || '';
+        closeMenu();
+        rtInput.focus();
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!rtCombo.contains(e.target)) closeMenu();
+    });
+  }
   const rtProbeBtn = document.getElementById('reality-target-probe-btn');
   const rtProbeOut = document.getElementById('reality-probe-result');
   if (rtInput && rtProbeBtn && rtProbeOut) {
