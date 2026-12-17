@@ -1265,7 +1265,6 @@ def mark_node_deployed_from_report(node_id: str, payload: dict[str, Any]) -> Non
                 pass
             query = urlencode({
                 "sni": selected_reality_target,
-                "obfs": "none",
                 "upmbps": "200",
                 "downmbps": "1000",
                 "pinSHA256": pin_for_uri,

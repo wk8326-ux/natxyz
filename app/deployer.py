@@ -956,13 +956,8 @@ PYEOF_CERTS
         fi
         sleep 1
         if command -v ss >/dev/null 2>&1; then
-          if grep -Eq '"type": "(hysteria2|tuic)"' {shell_quote(REMOTE_SINGBOX_CONFIG)}; then
-            ss_listen_args='-lunp'
-            ss_check_args='-lun'
-          else
-            ss_listen_args='-ltnp'
-            ss_check_args='-ltn'
-          fi
+          ss_listen_args='{"-lunp" if str(node.get("protocol_type") or "") in {"hysteria2", "tuic"} else "-ltnp"}'
+          ss_check_args='{"-lun" if str(node.get("protocol_type") or "") in {"hysteria2", "tuic"} else "-ltn"}'
           port_pids=$(ss $ss_listen_args 2>/dev/null | awk '$4 ~ /:{int(node["listen_port"])}$/ {{print $0}}' | sed -En 's/.*pid=([0-9][0-9]*).*/\1/p' | sort -u)
           for pid in $port_pids; do
             cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
@@ -1346,10 +1341,7 @@ def run_multi_real_deploy(nodes: list[dict], *, chain_entries: list[dict[str, An
             try:
                 certificate_output = executor.run(f"openssl x509 -in {cert_file} -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
                 certificate_pin = first_clean_output_line(certificate_output)
-                if protocol_type == "anytls":
-                    certificate_sha_output = executor.run(f"openssl x509 -in {cert_file} -outform DER 2>/dev/null | openssl dgst -sha256 -hex 2>/dev/null | awk '{{print $2}}' | sed 's/../&:/g; s/:$//'", timeout=25)
-                else:
-                    certificate_sha_output = executor.run(f"openssl x509 -in {cert_file} -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64", timeout=25)
+                certificate_sha_output = executor.run(f"openssl x509 -in {cert_file} -outform DER 2>/dev/null | openssl dgst -sha256 -hex 2>/dev/null | awk '{{print $2}}' | sed 's/../&:/g; s/:$//'", timeout=25)
                 certificate_sha256 = first_clean_output_line(certificate_sha_output)
             except Exception:
                 certificate_pin = ""

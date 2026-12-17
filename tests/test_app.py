@@ -116,7 +116,7 @@ def test_hysteria2_handler_builds_inbound_and_share_link() -> None:
     assert "pinnedPeerCertSha256=b2c0a1d9a3d4e5f67890123456789abcdef0123456789abcdef0123456789ab" in link
     assert "verifyPeerCertByName=www.example.com" in link
     assert "insecure=1" in link
-    assert "obfs=none" in link
+    assert "obfs=" not in link
     assert "upmbps=50" in link
     assert "downmbps=300" in link
     assert link.endswith("#HY2_NODE")
@@ -1496,7 +1496,8 @@ def test_create_hysteria2_node_and_subscription_payload() -> None:
     xray_decoded = base64.b64decode(xray_payload).decode("utf-8")
     hysteria2_line = next(line for line in xray_decoded.splitlines() if "HY2_CREATE_NODE" in line)
     assert "pinSHA256=b2c0a1d9a3d4e5f67890123456789abcdef0123456789abcdef0123456789ab" in hysteria2_line
-    assert "insecure=1" not in hysteria2_line
+    assert "insecure=1" in hysteria2_line
+    assert "obfs=none" not in hysteria2_line
     assert "pinnedPeerCertSha256=" not in hysteria2_line
     assert "verifyPeerCertByName=" not in hysteria2_line
 
@@ -2297,3 +2298,61 @@ def test_subscription_url_respects_public_base_url_and_proxy_proto(monkeypatch) 
     resp2 = client.get("/nodes", headers={"X-Forwarded-Proto": "https"})
     assert resp2.status_code == 200
     assert "https://testserver/sub/" in resp2.text
+
+
+def test_mixed_vless_and_hysteria2_same_vps_remote_script_checks_tcp_and_udp_separately() -> None:
+    import subprocess
+    from app.deployer import build_multi_singbox_config
+
+    vless_node = {
+        "node_id": "node_mix_vless",
+        "name": "MIX-VLESS",
+        "ip": "203.0.113.10",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "ssh_password": "pw",
+        "public_port": 44300,
+        "listen_port": 44300,
+        "protocol_type": "vless_reality_singbox",
+    }
+    hy2_node = {
+        "node_id": "node_mix_hy2",
+        "name": "MIX-HY2",
+        "ip": "203.0.113.10",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "ssh_password": "pw",
+        "public_port": 24443,
+        "listen_port": 24443,
+        "protocol_type": "hysteria2",
+    }
+    cfg = build_multi_singbox_config([
+        {
+            "node": vless_node,
+            "generated_uuid": "11111111-2222-3333-4444-555555555555",
+            "generated_private_key": "priv",
+            "generated_short_id": "abcd1234",
+            "selected_reality_target": "www.example.com",
+        },
+        {
+            "node": hy2_node,
+            "generated_uuid": "hy2-pass-1234",
+            "generated_private_key": "",
+            "generated_short_id": "",
+            "selected_reality_target": "www.example.com",
+        },
+    ])
+    script = build_remote_script(
+        vless_node,
+        singbox_config=cfg,
+        node_meta='{"node_id":"node_mix_vless"}',
+        agent_script="#!/bin/sh\necho ok\n",
+        singbox_archive_url="https://github.com/SagerNet/sing-box/releases/download/v1.11.0/sing-box-1.11.0-linux-amd64.tar.gz",
+        singbox_archive_name="sing-box-1.11.0-linux-amd64.tar.gz",
+        listen_checks=[("vless_reality_singbox", 44300), ("hysteria2", 24443)],
+    )
+    assert "ss_listen_args=-ltnp" in script or "ss_listen_args='-ltnp'" in script
+    assert "ss_check_args=-ltn" in script or "ss_check_args='-ltn'" in script
+    assert "ss -lun | awk '{print $4}' | grep -Eq '(^|:)24443$'" in script
+    res = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr

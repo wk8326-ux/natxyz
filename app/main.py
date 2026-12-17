@@ -978,16 +978,26 @@ def _hysteria2_link_for_client(link: str, client: str) -> str:
         return link
     parsed = urllib.parse.urlparse(link)
     query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    if (query.get("obfs") or [""])[-1].strip().lower() == "none":
+        query.pop("obfs", None)
     if client != "xray":
-        return link
+        return urllib.parse.urlunparse((
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            urllib.parse.urlencode({k: v[-1] for k, v in query.items()}),
+            parsed.fragment,
+        ))
     cert_pin = query.get("pinnedPeerCertSha256") or query.get("pinSHA256")
     if cert_pin:
         query["pinSHA256"] = [cert_pin[-1]]
-    query.pop("insecure", None)
+    query["insecure"] = ["1"]
     ordered = {}
     for key in [
         "sni",
         "peer",
+        "insecure",
         "pinSHA256",
         "obfs",
         "upmbps",

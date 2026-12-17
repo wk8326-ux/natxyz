@@ -86,7 +86,6 @@ class Hysteria2Protocol:
         down_mbps = _positive_int(node.get("hy2_down_mbps"), 1000)
         query_params = {
             "sni": server_name,
-            "obfs": "none",
             "upmbps": str(up_mbps),
             "downmbps": str(down_mbps),
         }
