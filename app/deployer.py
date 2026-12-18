@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import textwrap
@@ -142,10 +143,17 @@ class RemoteExecutor:
         self.password = password
 
     def run(self, script: str, *, timeout: int = 120) -> str:
+        env = os.environ.copy()
+        extra_paths = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        cur_path = env.get("PATH", "")
+        if "/usr/bin" not in cur_path.split(":"):
+            env["PATH"] = f"{cur_path}:{extra_paths}" if cur_path else extra_paths
+        sshpass_bin = shutil.which("sshpass", path=env["PATH"]) or "/usr/bin/sshpass"
+        ssh_bin = shutil.which("ssh", path=env["PATH"]) or "/usr/bin/ssh"
         args = [
-            "sshpass",
+            sshpass_bin,
             "-e",
-            "ssh",
+            ssh_bin,
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -158,7 +166,6 @@ class RemoteExecutor:
             "sh",
             "-s",
         ]
-        env = os.environ.copy()
         env["SSHPASS"] = str(self.password or "")
         proc = subprocess.run(
             args,
@@ -865,7 +872,7 @@ from pathlib import Path
 gomem = os.environ.get("SB_GOMEMLIMIT", "").strip()
 systemd_tpl = {systemd_script!r}
 openrc_tpl = {openrc_script!r}
-systemd_out = systemd_tpl.replace("__GOMEMLIMIT_SYSTEMD__", f"Environment=GOMEMLIMIT={{gomem}}\n" if gomem else "")
+systemd_out = systemd_tpl.replace("__GOMEMLIMIT_SYSTEMD__", f"Environment=GOMEMLIMIT={{gomem}}\\n" if gomem else "")
 openrc_out = openrc_tpl.replace("__GOMEMLIMIT_OPENRC__", f'export GOMEMLIMIT="{{gomem}}"' if gomem else "")
 Path({REMOTE_MARK_FILE!r}).write_text({(MARK_CONTENT + chr(10))!r})
 Path({(REMOTE_SINGBOX_CONFIG + ".new")!r}).write_text({(singbox_config + chr(10))!r})
@@ -913,7 +920,7 @@ for cert_path, key_path, server_name in cert_specs:
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key_path, '-out', cert_path, '-days', '3650', '-subj', f'/CN={{server_name}}', '-addext', f'subjectAltName = DNS:{{server_name}}'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         conf_path = '/tmp/natwebui-openssl.cnf'
-        Path(conf_path).write_text(f"[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_req\nprompt=no\n[req_distinguished_name]\nCN={{server_name}}\n[v3_req]\nsubjectAltName=DNS:{{server_name}}\n")
+        Path(conf_path).write_text(f"[req]\\ndistinguished_name=req_distinguished_name\\nx509_extensions=v3_req\\nprompt=no\\n[req_distinguished_name]\\nCN={{server_name}}\\n[v3_req]\\nsubjectAltName=DNS:{{server_name}}\\n")
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key_path, '-out', cert_path, '-days', '3650', '-config', conf_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     key_file.chmod(0o600)
 PYEOF_CERTS

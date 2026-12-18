@@ -2356,3 +2356,51 @@ def test_mixed_vless_and_hysteria2_same_vps_remote_script_checks_tcp_and_udp_sep
     assert "ss -lun | awk '{print $4}' | grep -Eq '(^|:)24443$'" in script
     res = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_embedded_python_heredocs_valid_ast(monkeypatch):
+    import ast
+    import re
+    from app.deployer import build_agent_script, build_remote_script, build_tunnel_remote_script
+
+    monkeypatch.setenv("NAT_WEBUI_PUBLIC_BASE_URL", "https://panel.example.com")
+    node = {
+        "id": "node_ast_check",
+        "name": "ast-check",
+        "ip": "1.2.3.4",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "ssh_password": "pw",
+        "public_port": 24443,
+        "listen_port": 24443,
+        "protocol_type": "hysteria2",
+        "cf_tunnel_token": "cf-token-demo",
+    }
+    agent_script = build_agent_script(node)
+    remote_script = build_remote_script(
+        node,
+        singbox_config='{"inbounds":[{"type":"hysteria2"}]}',
+        node_meta='{"node_id":"node_ast_check"}',
+        agent_script=agent_script,
+        singbox_archive_url="https://example.com/sing-box.tar.gz",
+        singbox_archive_name="sing-box.tar.gz",
+    )
+    tunnel_script = build_tunnel_remote_script(
+        node,
+        singbox_config='{"inbounds":[{"type":"vless"}]}',
+        node_meta='{"node_id":"node_ast_check"}',
+        agent_script=agent_script,
+        singbox_assets={"amd64": {"url": "https://example.com/sing-box.tar.gz", "name": "sing-box.tar.gz"}},
+    )
+    for name, script in (
+        ("agent_script", agent_script),
+        ("remote_script", remote_script),
+        ("tunnel_script", tunnel_script),
+    ):
+        blocks = re.findall(r"python3\s+-\s+<<'([A-Za-z0-9_]+)'(?:[^\n]*)\n(.*?)\n\1", script, re.S)
+        assert blocks, f"expected embedded python heredoc in {name}"
+        for tag, code in blocks:
+            try:
+                ast.parse(code)
+            except SyntaxError as exc:
+                raise AssertionError(f"{name} ({tag}) has invalid Python syntax: {exc}") from exc
