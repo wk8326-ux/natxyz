@@ -749,6 +749,28 @@ def build_remote_script(
     amd64_url = apply_github_mirror(assets.get("amd64", {}).get("url") or singbox_archive_url)
     arm64_url = apply_github_mirror(assets.get("arm64", {}).get("url") or amd64_url)
     armv7_url = apply_github_mirror(assets.get("armv7", {}).get("url") or amd64_url)
+    fw_ports: list[tuple[int, str]] = []
+    seen_fw: set[tuple[int, str]] = set()
+    port_sources = list(listen_checks) if listen_checks else [(str(node.get("protocol_type") or "vless_reality_singbox"), int(node["listen_port"]))]
+    for fw_proto, fw_port in port_sources:
+        p_num = int(fw_port)
+        p_name = str(fw_proto or "")
+        transports = ("udp",) if p_name in {"hysteria2", "tuic"} else (("tcp", "udp") if p_name == "ss2022" else ("tcp",))
+        for tr in transports:
+            key = (p_num, tr)
+            if key not in seen_fw:
+                seen_fw.add(key)
+                fw_ports.append(key)
+    ufw_allow_cmds = "\n".join(
+        f"          ufw allow {p_num}/{tr} comment 'natxyz sing-box' >/dev/null 2>&1 || true\n"
+        f"          echo 'INFO: ufw allowed {p_num}/{tr}'"
+        for p_num, tr in fw_ports
+    )
+    firewalld_allow_cmds = "\n".join(
+        f"          firewall-cmd --permanent --add-port={p_num}/{tr} >/dev/null 2>&1 || true\n"
+        f"          echo 'INFO: firewalld allowed {p_num}/{tr}'"
+        for p_num, tr in fw_ports
+    )
     extra_port_checks = ""
     if listen_checks and len(listen_checks) > 1:
         check_lines = []
@@ -1041,9 +1063,10 @@ PYEOF_CERTS
           fi{extra_port_checks}
         fi
         if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
-          echo 'WARN: ufw firewall is active; ensure port {int(node["listen_port"])} is allowed'
+{ufw_allow_cmds}
         elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-          echo 'WARN: firewalld is active; ensure port {int(node["listen_port"])} is allowed'
+{firewalld_allow_cmds}
+          firewall-cmd --reload >/dev/null 2>&1 || true
         fi
         if ! command -v crontab >/dev/null 2>&1; then
           echo 'ERROR: crontab is unavailable; cannot install Agent report schedule'

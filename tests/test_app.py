@@ -2404,3 +2404,36 @@ def test_embedded_python_heredocs_valid_ast(monkeypatch):
                 ast.parse(code)
             except SyntaxError as exc:
                 raise AssertionError(f"{name} ({tag}) has invalid Python syntax: {exc}") from exc
+
+
+def test_remote_script_auto_opens_firewall_ports():
+    import subprocess
+    from app.deployer import build_remote_script
+
+    node = {
+        "id": "node_fw_hy2",
+        "name": "fw-hy2",
+        "ip": "1.2.3.4",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "ssh_password": "pw",
+        "public_port": 34445,
+        "listen_port": 34445,
+        "protocol_type": "hysteria2",
+    }
+    script = build_remote_script(
+        node,
+        singbox_config='{"inbounds":[{"type":"hysteria2"}]}',
+        node_meta='{"node_id":"node_fw_hy2"}',
+        agent_script="#!/bin/sh\necho ok\n",
+        singbox_archive_url="https://example.com/sing-box.tar.gz",
+        singbox_archive_name="sing-box.tar.gz",
+        listen_checks=[("hysteria2", 34445), ("vless_reality_singbox", 34443), ("ss2022", 34446)],
+    )
+    assert "ufw allow 34445/udp comment 'natxyz sing-box'" in script
+    assert "ufw allow 34443/tcp comment 'natxyz sing-box'" in script
+    assert "ufw allow 34446/tcp comment 'natxyz sing-box'" in script
+    assert "ufw allow 34446/udp comment 'natxyz sing-box'" in script
+    assert "firewall-cmd --permanent --add-port=34445/udp" in script
+    res = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
